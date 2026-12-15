@@ -230,6 +230,9 @@ pub fn run_with_voice(
     let mut ended = a.text.is_none() && !stay_open;
     let mut ptt_active = false;
     let mut transcribing_since: Option<Instant> = None;
+    let mut active_task_id: Option<String> = None;
+    let mut said_in_active_task = false;
+    let mut reported_done_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     while Instant::now() < deadline && !ended {
         if (vhooks.poll_ui)() {
             break;
@@ -299,17 +302,36 @@ pub fn run_with_voice(
         match c.pump(Duration::from_millis(poll_ms))? {
             Some(BrainEvent::TaskUpdated(t)) => {
                 transcribing_since = None;
+                let tid = t.task_id.to_string();
                 if stay_open && !t.title.is_empty() && t.state == "active" {
-                    if let Some(cb) = vhooks.on_status.as_mut() {
-                        cb("working", &t.title);
+                    if active_task_id.as_deref() != Some(tid.as_str()) {
+                        active_task_id = Some(tid.clone());
+                        said_in_active_task = false;
+                        if let Some(cb) = vhooks.on_status.as_mut() {
+                            cb("working", &t.title);
+                        }
+                        eprintln!("[transcript] {}", t.title);
                     }
-                    eprintln!("[transcript] {}", t.title);
                 }
                 if matches!(t.state.as_str(), "done" | "stopped") {
-                    if stay_open
-                        && let Some(cb) = vhooks.on_status.as_mut()
-                    {
-                        cb("idle", "Hold Ctrl+Space to talk");
+                    if stay_open && active_task_id.as_deref() == Some(tid.as_str()) && reported_done_ids.insert(tid) {
+                        let summary = t
+                            .notes
+                            .last()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty() && *s != "done" && *s != "stopped" && *s != "asked");
+                        if let Some(text) = summary
+                            && !said_in_active_task
+                        {
+                            if let Some(cb) = vhooks.on_status.as_mut() {
+                                cb("speaking", text);
+                            }
+                            eprintln!("[done] {text}");
+                            c.speak(text);
+                        } else if let Some(cb) = vhooks.on_status.as_mut() {
+                            cb("idle", "Hold Ctrl+Space to talk");
+                        }
+                        active_task_id = None;
                     }
                     if !stay_open {
                         ended = true;
@@ -318,6 +340,7 @@ pub fn run_with_voice(
             }
             Some(BrainEvent::Say(s)) if stay_open => {
                 transcribing_since = None;
+                said_in_active_task = true;
                 if let Some(cb) = vhooks.on_status.as_mut() {
                     cb("speaking", &s.text);
                 }

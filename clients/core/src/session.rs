@@ -205,6 +205,13 @@ impl<T: Transport> Client<T> {
         self.voice = Some(voice);
     }
 
+    /// Speak a text line via the attached voice output engine (if any).
+    pub fn speak(&mut self, text: &str) {
+        if let Some(v) = self.voice.as_mut() {
+            v.speak(text);
+        }
+    }
+
     /// Silence any active TTS or Live voice playback immediately.
     pub fn stop_speaking(&mut self) {
         if let Some(v) = self.voice.as_mut() {

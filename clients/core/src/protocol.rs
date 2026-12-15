@@ -386,6 +386,8 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
