@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::backend::Backends;
+use crate::backend::{Backends, MicInput, PttEvent, VoiceOut};
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
@@ -27,6 +27,11 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    pub voice: bool,
+    pub speak: bool,
+    pub live: bool,
+    pub desktop: bool,
+    pub overlay: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +42,11 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        voice: false,
+        speak: false,
+        live: false,
+        desktop: false,
+        overlay: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,26 +58,37 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--voice" => {
+                a.voice = true;
+                a.speak = true;
+            }
+            "--speak" => a.speak = true,
+            "--no-speak" => a.speak = false,
+            "--live" => {
+                a.live = true;
+                a.speak = true;
+            }
+            "--desktop" => {
+                a.desktop = true;
+                a.overlay = true;
+                a.voice = true;
+                a.speak = true;
+            }
+            "--overlay" => a.overlay = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    // Headless CLI refuses drive mode (no consent UI). Desktop mode unlocks it
+    // only after an explicit OS consent dialog sets `VoiceHooks::drive_consent`.
+    if a.mode == Mode::Drive && !a.desktop {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
     Ok(a)
 }
 
 pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+    "usage: [--fake] [--desktop] [--overlay] [--brain URL] [--text TEXT] [--voice] [--speak|--no-speak] [--live] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -133,10 +154,51 @@ pub fn run(client_name: &str, a: &Args, backends: Backends) -> Result<Vec<String
     )
 }
 
+/// Optional voice/audio/desktop seams attached to [`run_with_voice`].
+pub struct VoiceHooks {
+    /// Push-to-talk hotkey transitions (Ctrl+Space on Windows).
+    pub ptt_events: Box<dyn FnMut() -> Vec<PttEvent>>,
+    /// Live microphone capture (24 kHz mono PCM16).
+    pub mic: Option<Box<dyn MicInput>>,
+    /// Spoken output (offline TTS + Live `0x03` voice stream).
+    pub voice: Option<Box<dyn VoiceOut>>,
+    /// Desktop UI status callback `(state_kind, detail)` for the floating overlay.
+    pub on_status: Option<Box<dyn FnMut(&str, &str)>>,
+    /// Desktop UI poll hook (returns true when user clicks Quit in the tray).
+    pub poll_ui: Box<dyn FnMut() -> bool>,
+    /// Explicit user consent for Drive mode (set only after OS consent dialog).
+    pub drive_consent: bool,
+}
+
+impl Default for VoiceHooks {
+    fn default() -> Self {
+        Self {
+            ptt_events: Box::new(Vec::new),
+            mic: None,
+            voice: None,
+            on_status: None,
+            poll_ui: Box::new(|| false),
+            drive_consent: false,
+        }
+    }
+}
+
 /// [`run`] with a real target and a user-input monitor.
 pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks) -> Result<Vec<String>, String> {
+    run_with_voice(client_name, a, backends, hooks, VoiceHooks::default())
+}
+
+/// [`run_with`] plus optional microphone, TTS/voice playback, and push-to-talk hotkey.
+pub fn run_with_voice(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    mut vhooks: VoiceHooks,
+) -> Result<Vec<String>, String> {
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = vhooks.drive_consent;
     if let Some(name) = &a.private {
         cfg.scope = CaptureScope::Private {
             display: 1,
@@ -147,24 +209,128 @@ pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(v) = vhooks.voice.take() {
+        c.set_voice_out(v);
+    }
     let created = c.start(Duration::from_secs(5))?;
     let mut out = vec![format!("session {} with {}", created.session, created.brain)];
     c.capture_once()?;
+    if a.live {
+        c.start_live(None)?;
+        if let Some(mic) = vhooks.mic.as_mut() {
+            mic.start()?;
+        }
+    }
     if let Some(text) = &a.text {
         c.send_text(text)?;
     }
     let deadline = Instant::now() + Duration::from_secs(a.seconds);
     let mut last_frame = Instant::now();
-    let mut ended = a.text.is_none();
+    let stay_open = a.voice || a.live || a.desktop;
+    let mut ended = a.text.is_none() && !stay_open;
+    let mut ptt_active = false;
+    let mut transcribing_since: Option<Instant> = None;
     while Instant::now() < deadline && !ended {
+        if (vhooks.poll_ui)() {
+            break;
+        }
         c.poll_user()?;
         if c.stopped() {
             break;
         }
-        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100))?
-            && matches!(t.state.as_str(), "done" | "stopped")
+        if let Some(since) = transcribing_since
+            && since.elapsed() >= Duration::from_secs(20)
         {
-            ended = true;
+            transcribing_since = None;
+        }
+        if a.voice && !a.live {
+            for ev in (vhooks.ptt_events)() {
+                match ev {
+                    PttEvent::Down if transcribing_since.is_some() => {
+                        if let Some(cb) = vhooks.on_status.as_mut() {
+                            cb("working", "Still transcribing, please wait...");
+                        }
+                        eprintln!("[transcribing in progress, ignoring Ctrl+Space]");
+                    }
+                    PttEvent::Down if !ptt_active => {
+                        c.stop_speaking();
+                        if let Some(mic) = vhooks.mic.as_mut() {
+                            if let Err(e) = mic.start() {
+                                eprintln!("mic error: {e}");
+                            } else {
+                                ptt_active = true;
+                                if let Some(cb) = vhooks.on_status.as_mut() {
+                                    cb("listening", "Release Ctrl+Space to send");
+                                }
+                                eprintln!("[listening... release Ctrl+Space to send]");
+                            }
+                        }
+                    }
+                    PttEvent::Up if ptt_active => {
+                        ptt_active = false;
+                        if let Some(mic) = vhooks.mic.as_mut() {
+                            for chunk in mic.drain() {
+                                c.send_audio(&chunk)?;
+                            }
+                            let tail = mic.stop();
+                            if !tail.is_empty() {
+                                c.send_audio(&tail)?;
+                            }
+                            c.end_audio()?;
+                            transcribing_since = Some(Instant::now());
+                            if let Some(cb) = vhooks.on_status.as_mut() {
+                                cb("working", "Transcribing...");
+                            }
+                            eprintln!("[transcribing...]");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if (ptt_active || a.live)
+            && let Some(mic) = vhooks.mic.as_mut()
+        {
+            for chunk in mic.drain() {
+                c.send_audio(&chunk)?;
+            }
+        }
+        let poll_ms = if ptt_active || a.live { 20 } else { 100 };
+        match c.pump(Duration::from_millis(poll_ms))? {
+            Some(BrainEvent::TaskUpdated(t)) => {
+                transcribing_since = None;
+                if stay_open && !t.title.is_empty() && t.state == "active" {
+                    if let Some(cb) = vhooks.on_status.as_mut() {
+                        cb("working", &t.title);
+                    }
+                    eprintln!("[transcript] {}", t.title);
+                }
+                if matches!(t.state.as_str(), "done" | "stopped") {
+                    if stay_open
+                        && let Some(cb) = vhooks.on_status.as_mut()
+                    {
+                        cb("idle", "Hold Ctrl+Space to talk");
+                    }
+                    if !stay_open {
+                        ended = true;
+                    }
+                }
+            }
+            Some(BrainEvent::Say(s)) if stay_open => {
+                transcribing_since = None;
+                if let Some(cb) = vhooks.on_status.as_mut() {
+                    cb("speaking", &s.text);
+                }
+                eprintln!("[say] {}", s.text);
+            }
+            Some(BrainEvent::Error(e)) if stay_open => {
+                transcribing_since = None;
+                if let Some(cb) = vhooks.on_status.as_mut() {
+                    cb("error", &e.message);
+                }
+                eprintln!("[error] {}: {}", e.code, e.message);
+            }
+            _ => {}
         }
         if c.stopped() {
             break; // Esc twice while a batch ran
@@ -172,6 +338,23 @@ pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks
         if last_frame.elapsed() >= Duration::from_secs(1) {
             c.capture_once()?;
             last_frame = Instant::now();
+        }
+    }
+    // If TTS is still speaking after a one-shot task completes, let it finish
+    // playing while continuing to poll Esc so the user can interrupt instantly.
+    if ended && !c.stopped() && c.is_speaking() {
+        let speech_deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < speech_deadline && c.is_speaking() && !c.stopped() {
+            c.poll_user()?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if ptt_active || a.live {
+        if let Some(mic) = vhooks.mic.as_mut() {
+            let _ = mic.stop();
+        }
+        if a.live {
+            let _ = c.stop_live();
         }
     }
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -188,7 +371,7 @@ pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks
     out.extend(c.said.iter().map(|s| format!("say: {s}")));
     if c.stopped() {
         out.push("stopped: Esc pressed twice".into());
-    } else if !ended {
+    } else if !ended && !stay_open {
         out.push("timed out before the task ended".into());
     }
     if !released.is_empty() {

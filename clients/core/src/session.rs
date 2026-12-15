@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, VoiceOut};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -60,6 +60,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -72,6 +73,7 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    voice: Option<Box<dyn VoiceOut>>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -90,6 +92,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -99,6 +102,7 @@ impl<T: Transport> Client<T> {
             in_flight: Vec::new(),
             stopped: false,
             monitor: None,
+            voice: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -165,6 +169,52 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Stream one 24 kHz mono PCM16 little-endian audio chunk (`0x02`) to the brain.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if pcm.is_empty() || self.stopped {
+            return Ok(());
+        }
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let ts = self.now();
+        let frame = media::encode(MediaKind::AudioIn, ts, self.audio_seq, pcm);
+        self.t.send_binary(frame)
+    }
+
+    /// Mark the end of a push-to-talk utterance so the brain transcribes and acts.
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Start a realtime Live voice+screen session.
+    pub fn start_live(&mut self, provider: Option<&str>) -> Result<(), String> {
+        match provider {
+            Some(p) => self.send(ev::LIVE_START, &json!({ "provider": p })),
+            None => self.send(ev::LIVE_START, &json!({})),
+        }
+    }
+
+    /// Stop the realtime Live session.
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Attach a voice output engine for offline TTS (`say`) and Live voice (`0x03`).
+    pub fn set_voice_out(&mut self, voice: Box<dyn VoiceOut>) {
+        self.voice = Some(voice);
+    }
+
+    /// Silence any active TTS or Live voice playback immediately.
+    pub fn stop_speaking(&mut self) {
+        if let Some(v) = self.voice.as_mut() {
+            v.stop_speaking();
+        }
+    }
+
+    /// True while TTS or Live voice audio is still synthesizing or playing.
+    pub fn is_speaking(&self) -> bool {
+        self.voice.as_ref().is_some_and(|v| v.is_speaking())
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -264,7 +314,15 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let text = match self.t.recv(timeout)? {
-            None | Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            None => return Ok(None),
+            Some(Incoming::Binary(bytes)) => {
+                if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&bytes)
+                    && let Some(v) = self.voice.as_mut()
+                {
+                    v.play_pcm(pcm);
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
@@ -277,7 +335,12 @@ impl<T: Transport> Client<T> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => self.labels.push(l.label.clone()),
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                if let Some(v) = self.voice.as_mut() {
+                    v.speak(&s.text);
+                }
+            }
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 let mut results: Vec<CommandResult> = Vec::new();
@@ -532,6 +595,10 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        // Any user Esc silences active TTS / Live playback right away (matching macOS).
+        if matches!(e.kind, UserEventKind::KeyDown { escape: true }) && e.tag != safety::EVENT_TAG {
+            self.stop_speaking();
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.in_flight.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);

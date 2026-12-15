@@ -71,6 +71,38 @@ pub trait Input {
     }
 }
 
+/// Push-to-talk hotkey transitions from the OS input monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PttEvent {
+    Down,
+    Up,
+}
+
+/// Live microphone capture producing 24 kHz mono 16-bit little-endian PCM chunks.
+pub trait MicInput {
+    fn start(&mut self) -> Result<(), String>;
+    /// Stop capturing and return any remaining buffered PCM16 tail.
+    fn stop(&mut self) -> Vec<u8>;
+    /// Drain ready PCM16 chunks (20-40 ms each) without blocking.
+    fn drain(&mut self) -> Vec<Vec<u8>>;
+}
+
+/// Spoken output: live PCM16 24 kHz mono playback (`0x03`) and offline TTS (`say`).
+pub trait VoiceOut {
+    /// Queue a 24 kHz mono PCM16 little-endian audio chunk for playback.
+    fn play_pcm(&mut self, pcm: &[u8]);
+    /// Drop any queued playback audio immediately (barge-in / Esc).
+    fn flush(&mut self);
+    /// Speak a text line using the local TTS engine.
+    fn speak(&mut self, text: &str);
+    /// Silence both TTS and queued PCM playback immediately.
+    fn stop_speaking(&mut self);
+    /// True while TTS synthesis or PCM playback is still active.
+    fn is_speaking(&self) -> bool {
+        false
+    }
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,

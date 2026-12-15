@@ -9,6 +9,7 @@
 //! and counts as the user's, which is the safe side. Background mode posts
 //! window messages that never pass through these hooks.
 
+use freefall_client_core::backend::PttEvent;
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -27,6 +28,54 @@ pub const WM_XBUTTONDOWN: u32 = 0x020B;
 pub const WM_XBUTTONUP: u32 = 0x020C;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const VK_ESCAPE: u32 = 0x1B;
+pub const VK_SPACE: u32 = 0x20;
+pub const VK_CONTROL: u32 = 0x11;
+pub const VK_LCONTROL: u32 = 0xA2;
+pub const VK_RCONTROL: u32 = 0xA3;
+
+/// Push-to-talk hotkey state machine (Ctrl+Space, matching macOS's Control+Space).
+/// Tracks key-down and key-up transitions from `WH_KEYBOARD_LL`, ignores agent-tagged
+/// events, and suppresses OS key-repeat duplicates.
+#[derive(Debug, Default)]
+pub struct PttState {
+    lctrl: bool,
+    rctrl: bool,
+    space: bool,
+    active: bool,
+}
+
+impl PttState {
+    pub fn observe(&mut self, wparam: u32, vk: u32, extra: usize, agent_tag: usize) -> Option<PttEvent> {
+        if extra == agent_tag && agent_tag != 0 {
+            return None;
+        }
+        let down = match wparam {
+            WM_KEYDOWN | WM_SYSKEYDOWN => true,
+            WM_KEYUP | WM_SYSKEYUP => false,
+            _ => return None,
+        };
+        match vk {
+            VK_LCONTROL => self.lctrl = down,
+            VK_RCONTROL => self.rctrl = down,
+            VK_CONTROL => {
+                self.lctrl = down;
+                self.rctrl = down;
+            }
+            VK_SPACE => self.space = down,
+            _ => return None,
+        }
+        let combo = (self.lctrl || self.rctrl) && self.space;
+        if combo && !self.active {
+            self.active = true;
+            Some(PttEvent::Down)
+        } else if !combo && self.active {
+            self.active = false;
+            Some(PttEvent::Up)
+        } else {
+            None
+        }
+    }
+}
 
 /// What a GetMessageW return value means for a message loop: a message to
 /// dispatch (non-zero), WM_QUIT (0), or an error (-1). Treating -1 as a
@@ -137,5 +186,19 @@ mod tests {
         assert_eq!(mouse(WM_MOUSEHWHEEL, 0, 0.0).unwrap().kind, UserEventKind::Scroll);
         assert!(mouse(0x0999, 0, 0.0).is_none());
         assert!(keyboard(0x0999, VK_ESCAPE, 0, 0.0).is_none());
+    }
+
+    #[test]
+    fn ptt_ctrl_space_emits_single_down_and_up_and_ignores_agent() {
+        let mut ptt = PttState::default();
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_LCONTROL, 0, EXTRA_INFO), None);
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_SPACE, 0, EXTRA_INFO), Some(PttEvent::Down));
+        // Key repeat does not re-fire Down
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_SPACE, 0, EXTRA_INFO), None);
+        // Agent-tagged release is ignored
+        assert_eq!(ptt.observe(WM_KEYUP, VK_SPACE, EXTRA_INFO, EXTRA_INFO), None);
+        // Real release fires Up
+        assert_eq!(ptt.observe(WM_KEYUP, VK_SPACE, 0, EXTRA_INFO), Some(PttEvent::Up));
+        assert_eq!(ptt.observe(WM_KEYUP, VK_LCONTROL, 0, EXTRA_INFO), None);
     }
 }

@@ -20,6 +20,7 @@
 //! The `win` module only calls the Windows APIs and is compiled on Windows
 //! (checked from a Mac with `make check-windows`).
 
+pub mod audio;
 pub mod background;
 pub mod frame;
 pub mod hooks;
@@ -31,7 +32,7 @@ pub mod winlist;
 pub mod win;
 
 use freefall_client_core::fakes;
-use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks, VoiceHooks};
 
 pub const CLIENT_NAME: &str = "freefall-windows/0.1";
 
@@ -54,6 +55,9 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = maybe_handle_keys_cli(&args) {
+        return code;
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -83,18 +87,199 @@ pub fn main() -> i32 {
 }
 
 #[cfg(windows)]
+fn maybe_handle_keys_cli(args: &[String]) -> Option<i32> {
+    match args.first().map(String::as_str) {
+        Some("--list-keys") => {
+            for &acct in win::cred::KNOWN_ACCOUNTS {
+                let status = if win::cred::has(acct) { "saved" } else { "missing" };
+                println!("{acct:<28} {status}");
+            }
+            Some(0)
+        }
+        Some("--set-key") => {
+            let Some(acct) = args.get(1) else {
+                eprintln!("usage: --set-key <ENV_VAR_NAME>  (reads secret from stdin)");
+                return Some(2);
+            };
+            eprint!("Enter secret for {acct} (will be stored in Windows Credential Manager): ");
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_err() {
+                eprintln!("error: failed to read secret from stdin");
+                return Some(1);
+            }
+            let secret = line.trim();
+            if secret.is_empty() {
+                eprintln!("error: empty secret");
+                return Some(2);
+            }
+            match win::cred::save(acct, secret) {
+                Ok(()) => {
+                    println!("Saved {acct} in Windows Credential Manager.");
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    Some(1)
+                }
+            }
+        }
+        Some("--delete-key") => {
+            let Some(acct) = args.get(1) else {
+                eprintln!("usage: --delete-key <ENV_VAR_NAME>");
+                return Some(2);
+            };
+            match win::cred::delete(acct) {
+                Ok(()) => {
+                    println!("Removed {acct} from Windows Credential Manager.");
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    Some(1)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn maybe_handle_keys_cli(_args: &[String]) -> Option<i32> {
+    None
+}
+
+#[cfg(windows)]
 fn real(a: &Args) -> Result<Vec<String>, String> {
     win::init()?;
+    let mut drive_consent = false;
+    if a.mode == freefall_client_core::protocol::Mode::Drive {
+        if !win::tray::confirm_drive_consent(a.private.as_deref()) {
+            return Err("drive mode declined by user".into());
+        }
+        drive_consent = true;
+    }
+
+    // In desktop mode, auto-start the local Python Brain inside a kill-on-close
+    // Win32 Job Object with keys read from Windows Credential Manager.
+    let _brain = if a.desktop {
+        let keys = win::cred::saved_env_keys();
+        Some(win::brain::ensure(&a.brain, None, &[], &keys)?)
+    } else {
+        None
+    };
+
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target)?;
-    let monitor = win::monitor::Monitor::start()?;
+    let mut monitor = win::monitor::Monitor::start()?;
+    let ptt_rx = monitor.take_ptt_rx();
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
     };
-    runner::run_with(CLIENT_NAME, a, backends, hooks)
+    let mic: Option<Box<dyn freefall_client_core::backend::MicInput>> = if a.voice || a.live {
+        Some(Box::new(win::audio::WasapiMic::new()))
+    } else {
+        None
+    };
+    let voice: Option<Box<dyn freefall_client_core::backend::VoiceOut>> = if a.speak || a.live {
+        match win::speech::WinVoiceOut::start() {
+            Ok(v) => Some(Box::new(v)),
+            Err(e) => {
+                eprintln!("warning: spoken output unavailable ({e}); continuing silently");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let overlay = if a.overlay {
+        match win::overlay::Overlay::start("Freefall", "Hold Ctrl+Space to talk") {
+            Ok(o) => Some(std::sync::Arc::new(o)),
+            Err(e) => {
+                eprintln!("warning: overlay unavailable ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let tray = if a.desktop {
+        match win::tray::Tray::start("Freefall — Hold Ctrl+Space to talk") {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("warning: tray icon unavailable ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let on_status: Option<Box<dyn FnMut(&str, &str)>> = overlay.as_ref().map(|ov| {
+        let ov = ov.clone();
+        Box::new(move |kind: &str, detail: &str| {
+            let (tone, title) = match kind {
+                "listening" => (win::overlay::PillTone::Listening, "Listening"),
+                "working" => (win::overlay::PillTone::Working, "Freefall"),
+                "speaking" => (win::overlay::PillTone::Speaking, "Speaking"),
+                "error" => (win::overlay::PillTone::Error, "Notice"),
+                _ => (win::overlay::PillTone::Idle, "Freefall"),
+            };
+            ov.set_status(tone, title, detail);
+        }) as Box<dyn FnMut(&str, &str)>
+    });
+
+    let mut overlay_visible = true;
+    let ov_toggle = overlay.clone();
+    let poll_ui: Box<dyn FnMut() -> bool> = Box::new(move || {
+        let Some(ref t) = tray else { return false };
+        for ev in t.drain() {
+            match ev {
+                win::tray::TrayEvent::ToggleOverlay => {
+                    overlay_visible = !overlay_visible;
+                    if let Some(ref ov) = ov_toggle {
+                        ov.set_visible(overlay_visible);
+                    }
+                }
+                win::tray::TrayEvent::Quit => return true,
+                win::tray::TrayEvent::SetMode(_) => {}
+            }
+        }
+        false
+    });
+
+    let vhooks = VoiceHooks {
+        ptt_events: Box::new(move || {
+            ptt_rx
+                .as_ref()
+                .map(|rx| rx.try_iter().collect())
+                .unwrap_or_default()
+        }),
+        mic,
+        voice,
+        on_status,
+        poll_ui,
+        drive_consent,
+    };
+    if a.voice || a.live {
+        match win::audio::default_mic_name() {
+            Ok(name) => eprintln!("Microphone: {name}"),
+            Err(e) => eprintln!("Microphone: unavailable ({e})"),
+        }
+    }
+    if a.speak || a.live {
+        match win::audio::default_speaker_name() {
+            Ok(name) => eprintln!("Speaker: {name}"),
+            Err(e) => eprintln!("Speaker: unavailable ({e})"),
+        }
+    }
+    if a.voice && !a.live {
+        eprintln!("Push-to-talk ready: hold Ctrl+Space to speak, release to send.");
+    }
+    runner::run_with_voice(CLIENT_NAME, a, backends, hooks, vhooks)
 }
 
 #[cfg(not(windows))]

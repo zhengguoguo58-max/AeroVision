@@ -1,34 +1,47 @@
 # Freefall for Windows
 
-The Windows client: the shared Rust core (`../core`) plus real Windows
-backends. One binary, `freefall-windows`, talks to the brain over the loopback
-WebSocket like the macOS app does.
+> **Attribution**: Based on [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT License). Full Windows desktop support (WASAPI voice capture/playback, WinRT offline TTS, `Ctrl+Space` push-to-talk hotkey, system tray, capture-excluded transparent overlay, Windows Credential Manager, Win32 Job Object brain lifecycle, Drive consent dialog, and Windows 11 multi-thread background input support) was added in this fork. Original MIT copyright notice is preserved in [../../LICENSE](../../LICENSE).
 
-```
-freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
-freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
+The Windows client combines the shared Rust core (`../core`) with native Windows backends in a single binary (`freefall-windows.exe`) using zero extra third-party crates (`windows = "=0.62.2"` only).
+
+> **Important — Client-Only Release Zip (Not Standalone)**:
+> `Freefall-Windows-x64.zip` contains **only** the Windows client binary (`freefall-windows.exe`), `LICENSE`, `README-Windows.md`, and `SHA256SUMS.txt`. It does **not** bundle the Python Brain or a local Whisper server.
+> - **Required (Python Brain)**: Install the Python backend from the repository (`uv venv .venv` + `uv pip install --python .venv\Scripts\python.exe -e .`), then either run `freefall-windows.exe` from the repo root, set `FREEFALL_PYTHON=<path-to-venv-python.exe>`, or start `freefall serve` yourself. (For a full MSI that bundles standalone CPython, see `packaging/build-msi.ps1` below.)
+> - **Required for Voice STT (choose one)**: Either store a cloud STT API key via `--set-key` (`OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY`), or install and run `whisper-server.exe` + `ggml-base.bin` locally on `127.0.0.1:8178` with `freefall serve --stt whisper-local`.
+
+```powershell
+# Desktop mode: tray icon + transparent capture-excluded status pill + Ctrl+Space voice + WinRT TTS + auto-managed local Brain
+freefall-windows.exe --desktop [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
+
+# Headless CLI mode (dry-run by default; --voice enables Ctrl+Space PTT; --speak enables offline TTS)
+freefall-windows.exe [--brain ws://127.0.0.1:8765/v1/session] [--text "..."] [--voice] [--speak] [--overlay]
+                     [--mode dry-run|background|guide] [--private APP] [--seconds N]
+
+# Manage API keys in Windows Credential Manager (stdin only; never passed via CLI arguments or stored in plaintext)
+freefall-windows.exe --list-keys
+freefall-windows.exe --set-key OPENROUTER_API_KEY
+freefall-windows.exe --delete-key OPENROUTER_API_KEY
+
+# Offline fake backends (any OS: nothing captured or touched)
+freefall-windows.exe --fake ...
 ```
 
-Dry-run is the default. Full screen is the default capture scope; `--private
-APP` (the executable name, e.g. `notepad`) binds the session to the topmost
-running instance of that app (pid plus process creation time). The client
-prints what it shares before the first frame, and Windows draws its yellow
-capture border around it while the run lasts. Esc twice stops everything.
+Dry-run is the default. Full screen is the default capture scope; `--private APP` (e.g. `notepad`) binds the session to the topmost running instance of that app (pid plus process creation time). Windows draws its yellow capture border around what is shared. Pressing **Esc** once silences TTS/voice immediately; pressing **Esc twice** stops everything.
 
 ## What each part does
 
-| Part | Windows API | Decisions (tested on any OS) |
+| Part | Windows API | Modules |
 |---|---|---|
-| Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
-| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, downscale to 1920 wide) |
-| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
-| Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
-| Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
-| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
-| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `modifier_guard`, `require_on_target`) |
-| Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
-| Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
+| Process identity, window list | `OpenProcess` + `GetProcessTimes`, `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs`, `win/probe.rs` |
+| Capture (full screen & Private mode) | Windows.Graphics.Capture (`GraphicsCaptureItem`), D3D11 staging readback, WIC JPEG | `frame.rs`, `win/capture.rs`, `win/jpeg.rs` |
+| Accessibility & secure fields | `IUIAutomation` (`ElementFromHandleBuildCache`); `UIA_IsPasswordPropertyId` cached and never read or acted on | `uia.rs`, `win/ax.rs` |
+| Background input (Win11 multi-thread aware) | UIA patterns (`Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`, `Value`, `SetFocus`) + `PostMessageW` with child-thread `GetGUIThreadInfo` enumeration and last-clicked child `HWND` memory (supports WinUI 3 apps such as Windows 11 Notepad `RichEditD2DPT`) | `background.rs`, `win/input.rs` |
+| Drive input & consent | `SendInput` tagged with `EVENT_TAG`, modifier guard, `VkKeyScanExW` layout resolution, held-key release; unlocked in `--desktop` only after explicit Win32 `MessageBoxW` consent (defaults to No) | `keys.rs`, `win/input.rs`, `win/tray.rs` |
+| Esc twice, takeover & Push-to-Talk | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on a dedicated thread; Esc silences speech, Esc twice kills session, `Ctrl+Space` drives Push-to-Talk down/up transitions | `hooks.rs`, `win/monitor.rs` |
+| Microphone & Live playback | Shared-mode **WASAPI** (`IAudioCaptureClient` → 24 kHz mono PCM16 40 ms chunks; `IAudioRenderClient` with instant `flush()` barge-in) + `IPropertyStore` default device names | `audio.rs`, `win/audio.rs` |
+| Offline TTS | WinRT `Windows.Media.SpeechSynthesis.SpeechSynthesizer` routed through `WasapiPlayer` for instant Esc/PTT interruption | `audio.rs`, `win/speech.rs` |
+| Transparent overlay & system tray | `WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE` + `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` status pill; `Shell_NotifyIconW` tray menu | `win/overlay.rs`, `win/tray.rs` |
+| API key storage & Brain lifecycle | **Windows Credential Manager** (`CredWriteW`/`CredReadW`/`CredDeleteW`) + **Win32 Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) auto-reaping the local Python Brain on exit/crash | `win/cred.rs`, `win/brain.rs` |
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,

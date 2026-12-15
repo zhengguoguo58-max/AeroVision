@@ -13,14 +13,16 @@ use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    EnumChildWindows, GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowThreadProcessId, IsWindow, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
 use super::probe;
@@ -29,10 +31,13 @@ use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
-/// skips it and `release_all` lets go of it.
+/// skips it and `release_all` lets go of it. Also remembers the last child
+/// window clicked in background mode so a following `type` or `press` lands
+/// on that control even when the app is unfocused or uses child UI threads.
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
+    last_focus: Option<(TargetBinding, isize)>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -44,11 +49,47 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
 }
 
-/// The target's control that takes keys: the thread's focus window; when
-/// that is null (the app is in the background, so Windows reports no
-/// focus), the caret's window, then the thread's active window, then the
-/// topmost window. Each candidate must belong to the target.
-fn focus_window(target: TargetBinding) -> Result<HWND, String> {
+/// Collects distinct UI thread IDs belonging to `top` and its child windows
+/// (WinUI 3 apps such as Windows 11 Notepad host controls like RichEditD2DPT
+/// on a separate UI thread from the top-level frame).
+fn window_threads(top: HWND, target_pid: u32) -> Vec<u32> {
+    struct State {
+        target_pid: u32,
+        threads: Vec<u32>,
+    }
+    unsafe extern "system" fn cb(h: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam points to State alive for the duration of EnumChildWindows.
+        let state = unsafe { &mut *(lparam.0 as *mut State) };
+        let mut pid = 0u32;
+        // SAFETY: plain thread/pid query on a window handle.
+        let tid = unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if tid != 0 && pid == state.target_pid && !state.threads.contains(&tid) {
+            state.threads.push(tid);
+        }
+        BOOL(1)
+    }
+    let mut state = State {
+        target_pid,
+        threads: Vec::new(),
+    };
+    // SAFETY: plain query on top window.
+    let top_tid = unsafe { GetWindowThreadProcessId(top, None) };
+    if top_tid != 0 {
+        state.threads.push(top_tid);
+    }
+    // SAFETY: state lives for the entire synchronous EnumChildWindows call.
+    unsafe {
+        let _ = EnumChildWindows(Some(top), Some(cb), LPARAM(&mut state as *mut State as isize));
+    }
+    state.threads
+}
+
+/// The target's control that takes keys: any thread's focus or caret window
+/// under the target's topmost window, then the last child window clicked in
+/// background mode (if still alive and owned by the target), then the thread's
+/// active window, then the topmost window. Every candidate must belong to the
+/// target.
+fn focus_window(target: TargetBinding, last_focus: Option<(TargetBinding, isize)>) -> Result<HWND, String> {
     let windows = probe::windows();
     let top = winlist::paint_order(&windows, target)
         .last()
@@ -56,19 +97,30 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
         .ok_or("off_target_window")?;
     // A Store app's input thread is its CoreWindow's, not the frame host's.
     let top = probe::hwnd(probe::owner_of(top).1);
-    // SAFETY: plain queries on a window of the target.
+    let mut focus_candidates = Vec::new();
+    let mut active_candidates = Vec::new();
+    // SAFETY: plain queries on windows of the target.
     unsafe {
-        let thread = GetWindowThreadProcessId(top, None);
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        let candidates = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| h.0 as isize)
-        } else {
-            [0; 3]
-        };
-        let h = probe::hwnd(winlist::first_window(&candidates, top.0 as isize));
+        for thread in window_threads(top, target.pid) {
+            let mut gui = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(thread, &mut gui).is_ok() {
+                focus_candidates.push(gui.hwndFocus.0 as isize);
+                focus_candidates.push(gui.hwndCaret.0 as isize);
+                active_candidates.push(gui.hwndActive.0 as isize);
+            }
+        }
+        if let Some((bound, raw)) = last_focus
+            && bound == target
+            && raw != 0
+            && IsWindow(Some(probe::hwnd(raw))).as_bool()
+        {
+            focus_candidates.push(raw);
+        }
+        focus_candidates.extend(active_candidates);
+        let h = probe::hwnd(winlist::first_window(&focus_candidates, top.0 as isize));
         if !owned_by(h, target) {
             return Err("off_target_window".into());
         }
@@ -81,7 +133,11 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+fn background(
+    events: &[PlannedEvent],
+    target: TargetBinding,
+    last_focus: &mut Option<(TargetBinding, isize)>,
+) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
     for m in msgs {
@@ -102,6 +158,8 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     let _ = ScreenToClient(h, &mut client);
                 }
                 post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
+                *last_focus = Some((target, h.0 as isize));
+                focus = Some(h);
             }
             Msg::Wheel { msg, x, y, delta } => {
                 let screen = POINT {
@@ -123,7 +181,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
             Msg::Key { msg, vk } => {
                 let h = match focus {
                     Some(h) => h,
-                    None => *focus.insert(focus_window(target)?),
+                    None => *focus.insert(focus_window(target, *last_focus)?),
                 };
                 // SAFETY: a pure mapping call.
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
@@ -133,7 +191,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
             Msg::Char { unit } => {
                 let h = match focus {
                     Some(h) => h,
-                    None => *focus.insert(focus_window(target)?),
+                    None => *focus.insert(focus_window(target, *last_focus)?),
                 };
                 post(h, background::WM_CHAR, unit as usize, 1)?;
             }
@@ -267,7 +325,7 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
+            Mode::Background => background(events, target.ok_or("no_target_app")?, &mut self.last_focus),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }

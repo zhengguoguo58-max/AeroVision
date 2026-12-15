@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use freefall_client_core::backend::PttEvent;
 use freefall_client_core::safety::UserEvent;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -17,9 +18,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
 
-use crate::hooks::{self, Pumped};
+use crate::hooks::{self, PttState, Pumped};
+use crate::keys::EXTRA_INFO;
 
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+static PTT_SINK: OnceLock<Mutex<Option<(Sender<PttEvent>, PttState)>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -42,6 +45,13 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        if let Some(ptt) = PTT_SINK.get()
+            && let Ok(mut guard) = ptt.lock()
+            && let Some((tx, state)) = guard.as_mut()
+            && let Some(ev) = state.observe(wparam.0 as u32, k.vkCode, k.dwExtraInfo, EXTRA_INFO)
+        {
+            let _ = tx.send(ev);
+        }
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -59,6 +69,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 
 pub struct Monitor {
     rx: Receiver<UserEvent>,
+    ptt_rx: Option<Receiver<PttEvent>>,
     thread: u32,
 }
 
@@ -66,8 +77,11 @@ impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
         let (tx, rx) = channel();
+        let (ptt_tx, ptt_rx) = channel();
         let sink = SINK.get_or_init(|| Mutex::new(None));
         *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
+        let ptt_sink = PTT_SINK.get_or_init(|| Mutex::new(None));
+        *ptt_sink.lock().map_err(|_| "monitor: poisoned")? = Some((ptt_tx, PttState::default()));
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         std::thread::Builder::new()
@@ -116,7 +130,11 @@ impl Monitor {
         let thread = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, thread })
+        Ok(Monitor {
+            rx,
+            ptt_rx: Some(ptt_rx),
+            thread,
+        })
     }
 
     /// Everything the user did since the last call. If the hook thread died,
@@ -128,12 +146,22 @@ impl Monitor {
         }
         events
     }
+
+    /// Take the push-to-talk event receiver (Ctrl+Space) for `VoiceHooks`.
+    pub fn take_ptt_rx(&mut self) -> Option<Receiver<PttEvent>> {
+        self.ptt_rx.take()
+    }
 }
 
 impl Drop for Monitor {
     fn drop(&mut self) {
         if let Some(sink) = SINK.get()
             && let Ok(mut g) = sink.lock()
+        {
+            *g = None;
+        }
+        if let Some(ptt) = PTT_SINK.get()
+            && let Ok(mut g) = ptt.lock()
         {
             *g = None;
         }

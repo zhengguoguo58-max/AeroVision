@@ -10,7 +10,56 @@
   <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Windows-10%2F11%20(x64)-0078D6?logo=windows" alt="Windows 10/11 x64">
 </p>
+
+> **Fork & Attribution / 版权与来源声明**
+>
+> 本项目基于 [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall)（MIT License）开发，**Windows 桌面端支持（含 WASAPI 语音采集/播放、WinRT 离线 TTS、`Ctrl+Space` 全局热键、系统托盘、透明防截屏悬浮窗、Windows Credential Manager 密钥存储、Job Object 进程托管、Drive 授权弹窗及 Win11 后台输入修复）为本 fork 新增**。原作者的 MIT 许可证与版权声明均在 [LICENSE](LICENSE) 中完整保留。
+>
+> This fork is based on [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT License). Native Windows desktop, voice, TTS, push-to-talk hotkey, tray, overlay, and Windows 11 background input support were added in this fork. Original MIT copyright and license notices are preserved in [LICENSE](LICENSE).
+
+## Windows Quick Start (This Fork)
+
+详见 [clients/windows/README.md](clients/windows/README.md)。
+
+> **重要说明（Release 压缩包内容边界，非“解压即用”）**：
+> `dist\Freefall-Windows-x64.zip` **仅包含 Windows 原生客户端（`freefall-windows.exe`）**、许可证与说明文档，**不包含 Python Brain 后端，也不包含本地 Whisper 模型/服务端**。在干净目录单独运行 `--desktop` 会提示 `cannot find Python for the local brain`，请按下方步骤先安装 Python Brain 后端（如需离线语音转写，另装本地 Whisper）。
+
+1. **安装 Python Brain 后端（必装，推荐 `uv`）**：
+   ```powershell
+   uv venv --python ">=3.11" .venv
+   uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+   ```
+   *(若在仓库目录之外运行 `freefall-windows.exe`，请先设置 `$env:FREEFALL_PYTHON = "<repo>\.venv\Scripts\python.exe"`，或先手动运行 `freefall serve`。)*
+2. **获取 Windows 客户端**：使用 `dist\Freefall-Windows-x64\freefall-windows.exe`，或从源码构建：
+   ```powershell
+   cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-windows --bin freefall-windows
+   ```
+3. **配置模型与语音转写后端（二选一）**：
+   - **云端 Key（存入 Windows 凭据管理器，绝不写进代码或明文文件）**：
+     ```powershell
+     .\dist\Freefall-Windows-x64\freefall-windows.exe --set-key OPENROUTER_API_KEY
+     .\dist\Freefall-Windows-x64\freefall-windows.exe --list-keys
+     ```
+   - **本地离线语音转写（可选，无 Key）**：另行下载 `whisper.cpp` 的 `whisper-server.exe` 与 `ggml-base.bin` 并启动：
+     ```powershell
+     whisper-server.exe --host 127.0.0.1 --port 8178 --inference-path /v1/audio/transcriptions -l auto -m ggml-base.bin
+     .venv\Scripts\python.exe -m freefall.cli serve --host 127.0.0.1 --port 8765 --stt whisper-local --stt-language zh
+     ```
+4. **启动 Windows 桌面模式**（托盘图标 + 透明防截屏状态胶囊 + `Ctrl+Space` 说话 + 离线 TTS + Job Object 托管本地 Brain）：
+   ```powershell
+   # 默认安全 Dry-run（仅规划不真点）
+   .\dist\Freefall-Windows-x64\freefall-windows.exe --desktop --mode dry-run --seconds 300
+
+   # 单应用隐私后台模式（如仅限记事本，不移动鼠标）
+   .\dist\Freefall-Windows-x64\freefall-windows.exe --desktop --mode background --private notepad --seconds 300
+
+   # Drive 模式（会先弹出置顶授权确认框，默认选“否”；连按两次 Esc 随时急停）
+   .\dist\Freefall-Windows-x64\freefall-windows.exe --desktop --mode drive --seconds 300
+   ```
+
+---
 
 <p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
 
