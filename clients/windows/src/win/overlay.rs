@@ -295,14 +295,12 @@ unsafe fn paint_pill(hwnd: HWND, x: i32, y: i32, state: &PillState) {
         let old_font = SelectObject(mem_dc, font.into());
         let _ = SetTextColor(mem_dc, COLORREF(0x00FA_F8F5));
 
-        let mut text = if state.detail.is_empty() {
+        let text = if state.detail.is_empty() {
             state.title.clone()
         } else {
             format!("{}  ·  {}", state.title, state.detail)
         };
-        if text.len() > 72 {
-            text.truncate(72);
-        }
+        let text: String = text.chars().take(48).collect();
         let mut wide = to_wide(&text);
         let mut rect = RECT {
             left: 42,
