@@ -31,9 +31,24 @@ public partial class MainWindow : Window
     private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS margins);
 
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+    private const int WM_SETICON = 0x0080;
+    private const int ICON_SMALL = 0;
+    private const int ICON_BIG = 1;
 
     [DllImport("user32.dll")]
     private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint ExtractIconEx(string lpszFile, int nIconIndex, out IntPtr phiconLarge, out IntPtr phiconSmall, uint nIcons);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    private IntPtr _hIconBig = IntPtr.Zero;
+    private IntPtr _hIconSmall = IntPtr.Zero;
 
     private Process? _clientProc;
     private Process? _whisperProc;
@@ -200,6 +215,7 @@ public partial class MainWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         var hwnd = new WindowInteropHelper(this).Handle;
+        ApplyNativeTaskbarIcon(hwnd);
         int dark = 1;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMUTABLE_DARK_MODE, ref dark, sizeof(int));
         int corner = DWMWCP_ROUND;
@@ -228,6 +244,29 @@ public partial class MainWindow : Window
         {
             RootBackdrop.Background = (Brush)FindResource("CanvasBrush");
         }
+    }
+
+    private void ApplyNativeTaskbarIcon(IntPtr hwnd)
+    {
+        try
+        {
+            var exePath = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return;
+            if (ExtractIconEx(exePath, 0, out var big, out var small, 1) > 0)
+            {
+                if (big != IntPtr.Zero)
+                {
+                    _hIconBig = big;
+                    SendMessage(hwnd, WM_SETICON, (IntPtr)ICON_BIG, big);
+                }
+                if (small != IntPtr.Zero)
+                {
+                    _hIconSmall = small;
+                    SendMessage(hwnd, WM_SETICON, (IntPtr)ICON_SMALL, small);
+                }
+            }
+        }
+        catch { /* fallback to XAML Window.Icon */ }
     }
 
     private static string LocateRepoRoot()
