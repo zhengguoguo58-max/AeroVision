@@ -16,7 +16,9 @@
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
@@ -26,7 +28,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
     UIA_ValuePatternId,
 };
-use windows::core::BSTR;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetForegroundWindow};
+use windows::core::{BSTR, w};
 
 use super::probe;
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
@@ -46,7 +49,37 @@ const _: () = {
 
 /// Bounds of one read, so a huge app cannot stall the session.
 const MAX_NODES: usize = 3000;
+const MAX_SCREEN_NODES: usize = 900;
 const MAX_DEPTH: usize = 40;
+
+fn desktop_listview_hwnd() -> Option<HWND> {
+    unsafe {
+        if let Ok(progman) = FindWindowW(w!("Progman"), None)
+            && !progman.0.is_null()
+            && let Ok(defview) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None)
+            && !defview.0.is_null()
+            && let Ok(lv) = FindWindowExW(Some(defview), None, w!("SysListView32"), None)
+            && !lv.0.is_null()
+        {
+            return Some(lv);
+        }
+        let mut worker: Option<HWND> = None;
+        while let Ok(w) = FindWindowExW(None, worker, w!("WorkerW"), None) {
+            if w.0.is_null() {
+                break;
+            }
+            if let Ok(defview) = FindWindowExW(Some(w), None, w!("SHELLDLL_DefView"), None)
+                && !defview.0.is_null()
+                && let Ok(lv) = FindWindowExW(Some(defview), None, w!("SysListView32"), None)
+                && !lv.0.is_null()
+            {
+                return Some(lv);
+            }
+            worker = Some(w);
+        }
+        None
+    }
+}
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -194,6 +227,46 @@ impl Accessibility for WinAx {
             let mut e = self.read(&root, false, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
+        }
+        let start = probe::memo_start_time();
+        Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+    }
+
+    fn screen_tree(&mut self, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.store.clear();
+        self.last.clear();
+        let my_pid = unsafe { GetCurrentProcessId() };
+        let mut roots: Vec<HWND> = Vec::with_capacity(3);
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() {
+            let (pid, resolved) = probe::owner_of(fg);
+            if pid != 0 && pid != my_pid {
+                roots.push(probe::hwnd(resolved));
+            }
+        }
+        if let Some(desktop_lv) = desktop_listview_hwnd()
+            && !roots.iter().any(|h| h.0 == desktop_lv.0)
+        {
+            roots.push(desktop_lv);
+        }
+        if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+            && !tray.0.is_null()
+            && !roots.iter().any(|h| h.0 == tray.0)
+        {
+            roots.push(tray);
+        }
+        for hwnd in roots {
+            if self.store.len() >= MAX_SCREEN_NODES {
+                break;
+            }
+            let root = match unsafe { self.uia.ElementFromHandleBuildCache(hwnd, &self.cache) } {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if let Ok(mut e) = self.read(&root, false, 0) {
+                map_rects(&mut e, region, frame);
+                self.last.push(e);
+            }
         }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())

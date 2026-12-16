@@ -131,7 +131,17 @@ def test_openai_session_update_has_tools_and_vad():
     from freefall.live import TOOLS
 
     s = b.session_update("sys", TOOLS)["session"]
-    assert {t["name"] for t in s["tools"]} == {"act", "find", "check", "say", "task", "draw"}
+    assert {t["name"] for t in s["tools"]} == {
+        "act",
+        "find",
+        "check",
+        "say",
+        "task",
+        "draw",
+        "file",
+        "shell",
+        "clipboard",
+    }
     assert s["audio"]["input"]["turn_detection"]["interrupt_response"] is True
     assert b.prefers_crops and b.max_fps <= 1
 

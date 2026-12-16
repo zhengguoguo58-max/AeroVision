@@ -16,11 +16,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageChops
@@ -32,14 +37,29 @@ from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+LIVE_PROMPT = f"""You are AeroVision, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+Language rule: ALWAYS speak and respond in natural, clear Mandarin Chinese (简体中文/普通话) unless the user explicitly speaks or asks for another language. Never switch to random languages.
+
+Speed & Reliability rules:
+- For creating a NEW file/folder (including on Desktop / 桌面): call file(op="write", ..., open_after=true) so it creates the file in 10ms AND opens it immediately for the user to see. NEVER right-click the desktop to create files.
+- IMPORTANT: If Notepad or another editor is ALREADY OPEN on screen and the user asks you to write/replace text inside it, DO NOT edit the file on disk with file(...) (Notepad will not auto-reload!). Instead, click inside the text editing area (use @"文本编辑器" or @"编辑区", NEVER click the filename tab!) and call clipboard(op="set", text="...", paste=true, select_all=true) — do NOT emit act and clipboard in parallel in the same turn, or pass select_all=true to clipboard directly after focusing!
+- For opening websites or web searches: call shell('Start-Process "https://..."') for instant 10ms browser launch.
+- For system settings (Bluetooth, Display, Sound, etc.): call shell('Start-Process "ms-settings:..."') directly.
+- For clicking visual UI buttons, icons, menus, or web elements: use act(lines) with click/double @"target" or instant keyboard shortcuts (like press alt+f4 to close the active window, press ctrl+w to close a tab, press ctrl+s to save, open "notepad"). NEVER use shell taskkill to close ordinary windows—always use act(["press alt+f4"]).
+
+Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies brief and natural, and never read out coordinates.
+Honesty rule: NEVER say you created, opened, closed, clicked, or changed something unless you ACTUALLY called the tool and received ok=true in this turn. If a tool fails, say so briefly.
 
 Tools:
-- act(lines): run Freefall command lines in order, one per item:
-    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+- file(op, path, content, dest, open_after): direct OS file & folder operations (10ms, 100% reliable):
+    op="write" (create/overwrite file), "append", "mkdir" (create folder), "read", "list", "move" (rename/move to dest), "delete" (asks user confirmation).
+    path supports shortcuts like "Desktop/note.txt", "桌面/测试.txt", "Documents/...", "Downloads/...", or full paths like "D:/foo.txt".
+- shell(command, timeout_s): run a PowerShell (Windows) / shell command directly for fine-grained system, file search, batch, or automation tasks. Destructive commands automatically ask the user for confirmation.
+- clipboard(op, text, paste): op="set" copies UTF-8 text to clipboard (if paste=true, immediately pastes it with Ctrl+V into the focused app); op="get" reads current clipboard text.
+- act(lines): run Freefall GUI command lines in order, one per item:
+    open "notepad"     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
+    type "text"        press enter        press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -54,6 +74,56 @@ Tools:
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 TOOLS = [
+    ToolSpec(
+        "file",
+        'Direct OS file/folder operations (100% reliable, instant). Use this instead of GUI right-click menus for creating, editing, reading, listing, moving, or deleting files/folders. Supports "Desktop/...", "桌面/...", "Documents/...", "Downloads/...", or full paths.',
+        {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["write", "create", "append", "mkdir", "read", "list", "move", "rename", "delete"],
+                },
+                "path": {"type": "string", "description": "File or folder path (e.g. 'Desktop/test.txt')."},
+                "content": {"type": "string", "description": "UTF-8 text content for write/create/append."},
+                "dest": {"type": "string", "description": "Destination path for move/rename."},
+                "open_after": {
+                    "type": "boolean",
+                    "description": "Open the created/written file or folder immediately so the user sees it.",
+                },
+            },
+            "required": ["op", "path"],
+        },
+    ),
+    ToolSpec(
+        "shell",
+        "Run a PowerShell (Windows) or shell command for fine-grained system, search, batch, or automation tasks. Destructive commands ask user confirmation.",
+        {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Command to execute."},
+                "timeout_s": {"type": "integer", "description": "Optional timeout in seconds (default 20, max 60)."},
+            },
+            "required": ["command"],
+        },
+    ),
+    ToolSpec(
+        "clipboard",
+        "Read or write the system clipboard. With op='set' and paste=true, instantly pastes Chinese or long text into the focused input box (set select_all=true to replace existing text cleanly).",
+        {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["set", "get"]},
+                "text": {"type": "string", "description": "Text to put on clipboard when op='set'."},
+                "paste": {"type": "boolean", "description": "If true with op='set', immediately press Ctrl+V."},
+                "select_all": {
+                    "type": "boolean",
+                    "description": "If true with paste=true, press Ctrl+A before Ctrl+V to replace all text in the focused editor.",
+                },
+            },
+            "required": ["op"],
+        },
+    ),
     ToolSpec(
         "act",
         'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
@@ -106,6 +176,7 @@ TOOLS = [
 ]
 
 REF = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
+BARE_TARGET = re.compile(r'^((?:click|double|right|move|scroll)\s+)(?:"([^"]+)"|\'([^\']+)\')', re.I)
 RAW_TOLERANCE_PX = 16
 
 
@@ -424,6 +495,9 @@ class LiveAgent:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
         handler = {
+            "file": self.tool_file,
+            "shell": self.tool_shell,
+            "clipboard": self.tool_clipboard,
             "act": self.tool_act,
             "find": self.tool_find,
             "check": self.tool_check,
@@ -452,6 +526,20 @@ class LiveAgent:
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
         )
+        try:
+            log_dir = Path("runs")
+            try:
+                log_dir.mkdir(exist_ok=True)
+                log_path = log_dir / "live-latest.jsonl"
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(json.dumps(self.trace[-1], ensure_ascii=False) + "\n")
+            except OSError:
+                fallback_dir = Path.home() / ".local" / "state" / "aerovision"
+                fallback_dir.mkdir(parents=True, exist_ok=True)
+                with (fallback_dir / "live-latest.jsonl").open("a", encoding="utf-8") as lf:
+                    lf.write(json.dumps(self.trace[-1], ensure_ascii=False) + "\n")
+        except Exception:
+            pass
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
@@ -479,8 +567,17 @@ class LiveAgent:
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        """Replace @"target" / @tN (or bare quoted "target" after a pointer verb) with coordinates."""
         m = REF.search(line)
+        if not m:
+            bm = BARE_TARGET.match(line)
+            if bm:
+                desc = bm.group(2) or bm.group(3)
+                f = await self.resolver.find(desc)
+                if f is None:
+                    return None, f"could not find {desc!r} on screen"
+                self._ref(f)
+                return bm.group(1) + f"{f.x} {f.y}" + line[bm.end() :], None
         if m:
             desc = m.group(1) or m.group(2)
             if desc:
@@ -573,6 +670,328 @@ class LiveAgent:
     async def tool_say(self, text: str = "") -> dict:
         await self.s.emit("say", text=text[:300])
         return {"ok": True}
+
+    async def _confirm_user(self, summary: str) -> bool:
+        s = self.s
+        if not hasattr(s, "request"):
+            return True
+        key = uuid.uuid4().hex
+        if hasattr(s, "label"):
+            await s.label("Waiting for you")
+        approved = await s.request(
+            key,
+            "confirm.request",
+            25,
+            confirm_id=key,
+            cmd_id=getattr(s, "cmd_id", key),
+            summary=summary[:120],
+            countdown_s=25,
+        )
+        if hasattr(s, "label"):
+            await s.label("Working")
+        return approved is True
+
+    @staticmethod
+    def _known_folder(kind: str) -> Path:
+        home = Path.home()
+        fallback = {"desktop": home / "Desktop", "documents": home / "Documents", "downloads": home / "Downloads"}[kind]
+        if sys.platform != "win32":
+            return fallback
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            ids = {
+                "desktop": GUID(0xB4BFCC3A, 0xDB2C, 0x424C, (ctypes.c_ubyte * 8)(0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41)),
+                "documents": GUID(0xFDD39AD0, 0x238F, 0x46AF, (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7)),
+                "downloads": GUID(0x374DE290, 0x123F, 0x4565, (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B)),
+            }
+            shell32 = ctypes.windll.shell32
+            ole32 = ctypes.windll.ole32
+            p_path = ctypes.c_wchar_p()
+            hr = shell32.SHGetKnownFolderPath(ctypes.byref(ids[kind]), 0, None, ctypes.byref(p_path))
+            if hr == 0 and p_path.value:
+                res = Path(p_path.value)
+                ole32.CoTaskMemFree(p_path)
+                return res
+        except Exception:
+            pass
+        return fallback
+
+    @staticmethod
+    def _notify_shell_dir(directory: Path) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+
+            SHCNE_UPDATEDIR = 0x00001000
+            SHCNF_PATHW = 0x0005
+            ctypes.windll.shell32.SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, str(directory), None)
+        except Exception:
+            pass
+
+    def _resolve_path(self, raw: str) -> Path:
+        s = (raw or "").strip().strip('"').strip("'")
+        desktop = self._known_folder("desktop")
+        documents = self._known_folder("documents")
+        downloads = self._known_folder("downloads")
+        norm = s.replace("\\", "/")
+        lower = norm.lower()
+        prefixes = {
+            "desktop/": desktop,
+            "桌面/": desktop,
+            "documents/": documents,
+            "文档/": documents,
+            "downloads/": downloads,
+            "下载/": downloads,
+        }
+        if lower in ("desktop", "桌面"):
+            return desktop
+        if lower in ("documents", "文档"):
+            return documents
+        if lower in ("downloads", "下载"):
+            return downloads
+        for pre, base in prefixes.items():
+            if lower.startswith(pre):
+                return (base / norm[len(pre) :]).resolve()
+        p = Path(os.path.expandvars(os.path.expanduser(s)))
+        if not p.is_absolute():
+            p = desktop / p
+        return p.resolve()
+
+    async def tool_file(
+        self,
+        op: str = "read",
+        path: str = "",
+        content: str = "",
+        dest: str = "",
+        open_after: bool = False,
+    ) -> dict:
+        op = (op or "").strip().lower()
+        if not path.strip():
+            return {"ok": False, "error": "path is required"}
+        p = self._resolve_path(path)
+        mutating = op in ("write", "create", "append", "mkdir", "move", "rename", "delete")
+        mode = getattr(self.s, "mode", "drive")
+        if mutating and mode in ("dry-run", "guide"):
+            return {"ok": False, "error": f"{mode} mode: file {op} is disabled"}
+
+        try:
+            if op == "list":
+                if not p.exists():
+                    return {"ok": False, "error": f"not found: {p}"}
+                if not p.is_dir():
+                    return {"ok": False, "error": f"not a directory: {p}"}
+                entries = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:60]
+                return {
+                    "ok": True,
+                    "path": str(p),
+                    "items": [{"name": e.name, "dir": e.is_dir()} for e in entries],
+                }
+            if op == "read":
+                if not p.is_file():
+                    return {"ok": False, "error": f"file not found: {p}"}
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                return {"ok": True, "path": str(p), "content": txt[:8000], "truncated": len(txt) > 8000}
+            if op == "mkdir":
+                p.mkdir(parents=True, exist_ok=True)
+                self._notify_shell_dir(p.parent)
+                if open_after and sys.platform == "win32":
+                    os.startfile(str(p))
+                return {"ok": True, "path": str(p), "created": True}
+            if op in ("write", "create"):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                enc = "utf-8-sig" if (sys.platform == "win32" and p.suffix.lower() == ".txt") else "utf-8"
+                p.write_text(content or "", encoding=enc)
+                self._notify_shell_dir(p.parent)
+                if open_after and sys.platform == "win32":
+                    os.startfile(str(p))
+                return {"ok": True, "path": str(p), "bytes": len((content or "").encode("utf-8"))}
+            if op == "append":
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with p.open("a", encoding="utf-8") as f:
+                    f.write(content or "")
+                return {"ok": True, "path": str(p), "appended": True}
+            if op in ("move", "rename"):
+                if not dest.strip():
+                    return {"ok": False, "error": "dest is required for move/rename"}
+                d = self._resolve_path(dest)
+                if not p.exists():
+                    return {"ok": False, "error": f"source not found: {p}"}
+                d.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(p), str(d))
+                return {"ok": True, "from": str(p), "to": str(d)}
+            if op == "delete":
+                if not p.exists():
+                    return {"ok": False, "error": f"not found: {p}"}
+                if not await self._confirm_user(f"删除 {p.name}"):
+                    return {"ok": False, "error": "denied by user"}
+                if p.is_dir():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink()
+                return {"ok": True, "deleted": str(p)}
+            return {"ok": False, "error": f"unknown file op: {op}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:240]}
+
+    async def tool_shell(self, command: str = "", timeout_s: int = 20) -> dict:
+        cmd = (command or "").strip()
+        if not cmd:
+            return {"ok": False, "error": "command is required"}
+        mode = getattr(self.s, "mode", "drive")
+        if mode in ("dry-run", "guide"):
+            return {"ok": False, "error": f"{mode} mode: shell is disabled"}
+
+        risky = re.search(
+            r"(?i)\b(rm|del|erase|rmdir|remove-item|format-|stop-computer|restart-computer|shutdown|"
+            r"taskkill|diskpart|clear-content|reg\s+delete|set-executionpolicy|net\s+user)\b",
+            cmd,
+        )
+        if risky:
+            if not await self._confirm_user(f"运行命令: {cmd[:60]}"):
+                return {"ok": False, "error": "denied by user"}
+
+        t = max(2, min(int(timeout_s or 20), 60))
+        if sys.platform == "win32":
+            wrapped = (
+                "$PSDefaultParameterValues['*:Encoding']='utf8'; "
+                "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; "
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                + cmd
+            )
+            argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", wrapped]
+        else:
+            argv = ["sh", "-c", cmd]
+
+        def _run():
+            kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": t,
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            return subprocess.run(argv, **kwargs)
+
+        try:
+            cp = await asyncio.to_thread(_run)
+            return {
+                "ok": cp.returncode == 0,
+                "returncode": cp.returncode,
+                "stdout": (cp.stdout or "").strip()[:3000],
+                "stderr": (cp.stderr or "").strip()[:1000],
+            }
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": f"command timed out after {t}s"}
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:240]}
+
+    async def tool_clipboard(
+        self,
+        op: str = "get",
+        text: str = "",
+        paste: bool = False,
+        select_all: bool = False,
+    ) -> dict:
+        op = (op or "get").strip().lower()
+        if sys.platform != "win32":
+            return {"ok": False, "error": "clipboard only implemented on Windows"}
+
+        import ctypes
+        from ctypes import wintypes
+
+        CF_UNICODETEXT = 13
+        GMEM_MOVEABLE = 0x0002
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        u32.OpenClipboard.argtypes = [wintypes.HWND]
+        u32.OpenClipboard.restype = wintypes.BOOL
+        u32.CloseClipboard.argtypes = []
+        u32.CloseClipboard.restype = wintypes.BOOL
+        u32.EmptyClipboard.argtypes = []
+        u32.EmptyClipboard.restype = wintypes.BOOL
+        u32.GetClipboardData.argtypes = [wintypes.UINT]
+        u32.GetClipboardData.restype = wintypes.HANDLE
+        u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        u32.SetClipboardData.restype = wintypes.HANDLE
+        k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k32.GlobalAlloc.restype = wintypes.HGLOBAL
+        k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalUnlock.restype = wintypes.BOOL
+
+        if op == "get":
+            def _get() -> str:
+                if not u32.OpenClipboard(None):
+                    raise RuntimeError("OpenClipboard failed")
+                try:
+                    h = u32.GetClipboardData(CF_UNICODETEXT)
+                    if not h:
+                        return ""
+                    ptr = k32.GlobalLock(h)
+                    if not ptr:
+                        return ""
+                    try:
+                        return ctypes.wstring_at(ptr)
+                    finally:
+                        k32.GlobalUnlock(h)
+                finally:
+                    u32.CloseClipboard()
+
+            try:
+                val = await asyncio.to_thread(_get)
+                return {"ok": True, "text": val[:4000]}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)[:200]}
+
+        if op == "set":
+            def _set(val: str) -> None:
+                data = (val + "\0").encode("utf-16-le")
+                h = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+                if not h:
+                    raise RuntimeError("GlobalAlloc failed")
+                ptr = k32.GlobalLock(h)
+                if not ptr:
+                    raise RuntimeError("GlobalLock failed")
+                ctypes.memmove(ptr, data, len(data))
+                k32.GlobalUnlock(h)
+                if not u32.OpenClipboard(None):
+                    raise RuntimeError("OpenClipboard failed")
+                try:
+                    u32.EmptyClipboard()
+                    if not u32.SetClipboardData(CF_UNICODETEXT, h):
+                        raise RuntimeError("SetClipboardData failed")
+                finally:
+                    u32.CloseClipboard()
+
+            try:
+                await asyncio.to_thread(_set, text or "")
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)[:200]}
+            if paste:
+                async with self.act_lock:
+                    cmds = ["press ctrl+a", "press ctrl+v"] if select_all else ["press ctrl+v"]
+                    out = await self.s.live_act(cmds)
+                status = out[-1] if out else "no result"
+                if act_failed(status) or any("busy:" in str(x).lower() for x in out):
+                    return {"ok": False, "pasted": False, "error": status, "done": out}
+                return {"ok": True, "pasted": True, "done": out}
+            return {"ok": True, "pasted": False}
+
+        return {"ok": False, "error": f"unknown clipboard op: {op}"}
 
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
         s = self.s

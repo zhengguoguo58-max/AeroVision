@@ -40,6 +40,12 @@ pub trait Accessibility {
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
+    /// Full-screen mode accessibility tree (foreground window + desktop icons + taskbar),
+    /// skipping password fields and the client's own windows. Defaults to empty on platforms
+    /// that have not implemented full-screen AX yet.
+    fn screen_tree(&mut self, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        Ok(Vec::new())
+    }
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
@@ -68,6 +74,10 @@ pub trait Input {
     /// releases before returning the error.
     fn release_all(&mut self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
+    }
+    /// Launch a desktop app, folder, or URL (`open` command in Drive/Background mode).
+    fn open(&mut self, _target: &str) -> Result<&'static str, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
     }
 }
 

@@ -109,9 +109,15 @@ SAFE_COMBOS = [
 ]
 # Windows and Linux use these (the session's platform; ctrl is "control",
 # alt "option", the Windows or Super key "cmd" after normalize_key).
-WINDOWS_SAFE_COMBOS = [{"control", key} for key in ("l", "t", "f", "c", "a", "z", "r", "tab", "=", "+", "-")] + [
+WINDOWS_SAFE_COMBOS = [
+    {"control", key} for key in ("l", "t", "f", "c", "v", "w", "s", "a", "z", "y", "r", "tab", "=", "+", "-")
+] + [
     {"shift", "tab"},
     {"option", "tab"},
+    {"option", "f4"},
+    {"cmd", "d"},
+    {"cmd", "left"},
+    {"cmd", "right"},
     {"control", "shift", "tab"},
     {"control", "shift", "t"},
 ]

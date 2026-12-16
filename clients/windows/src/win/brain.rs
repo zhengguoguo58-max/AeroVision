@@ -9,6 +9,7 @@
 
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -99,6 +100,16 @@ pub fn find_python() -> Option<PathBuf> {
             return Some(venv);
         }
     }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["python.exe", "python3.exe"] {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -133,7 +144,11 @@ pub fn ensure(
         return Ok(BrainHandle::External);
     };
     if listening(&host, port) {
-        return Ok(BrainHandle::External);
+        // Re-check briefly so we never attach to a dying Brain from a recent stop/restart.
+        std::thread::sleep(Duration::from_millis(250));
+        if listening(&host, port) {
+            return Ok(BrainHandle::External);
+        }
     }
     let py = find_python().ok_or("cannot find Python for the local brain (set FREEFALL_PYTHON or run from repo root)")?;
     let job = create_kill_on_close_job()?;
@@ -149,7 +164,8 @@ pub fn ensure(
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -175,6 +191,7 @@ pub fn ensure(
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if listening(&host, port) {
+            std::thread::sleep(Duration::from_millis(200));
             return Ok(BrainHandle::Owned { child, job });
         }
         if let Ok(Some(status)) = child.try_wait() {

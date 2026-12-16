@@ -1,63 +1,55 @@
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/freefall-logo-light.png">
-    <img src="assets/freefall-logo-light.png" alt="Freefall" width="320">
-  </picture>
-</h1>
+<h1 align="center">AeroVision</h1>
 
 <p align="center">
-  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <b>Windows 桌面级语音与视觉 AI 助手 · 开源 Skydive 体验（基于 <a href="https://github.com/walidboulanouar/freefall">walidboulanouar/freefall</a>）</b>
+</p>
+
+<p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
   <img src="https://img.shields.io/badge/Windows-10%2F11%20(x64)-0078D6?logo=windows" alt="Windows 10/11 x64">
+  <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
+  <a href="https://github.com/zhengguoguo58-max/AeroVision/releases"><img src="https://img.shields.io/github/v/release/zhengguoguo58-max/AeroVision?label=Download%20Release" alt="Latest Release"></a>
 </p>
 
 > **Fork & Attribution / 版权与来源声明**
 >
-> 本项目基于 [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall)（MIT License）开发，**Windows 桌面端支持（含 WASAPI 语音采集/播放、WinRT 离线 TTS、`Ctrl+Space` 全局热键、系统托盘、透明防截屏悬浮窗、Windows Credential Manager 密钥存储、Job Object 进程托管、Drive 授权弹窗及 Win11 后台输入修复）为本 fork 新增**。原作者的 MIT 许可证与版权声明均在 [LICENSE](LICENSE) 中完整保留。
+> **AeroVision** 基于开源项目 [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall)（MIT License）二次开发。本项目在原仓库基础上完整新增了 **Windows 原生桌面交互体系**：WPF 液态玻璃主界面（`AeroVision.exe`，支持 5 国语言自动适配）、DWM VSync 高帧率可交互灵动岛（一键急停 `■` + 风险操作内联确认 `✓/×`）、Skydive 风格伴侣光标与贝塞尔曲线飞行、全屏多显示器防截屏画笔标注层、全屏 UIA 中英文毫秒级控件定位、混合架构系统直连工具（`file` / `shell` / 原生 UTF-16 `clipboard`）、WASAPI 语音采集与多帧人声打断（Barge-in）、Neural TTS、Windows 凭据管理器加密密钥存储及 Job Object 进程托管。原作者的 MIT 许可证与版权声明均在 [LICENSE](LICENSE) 中完整保留。
 >
-> This fork is based on [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT License). Native Windows desktop, voice, TTS, push-to-talk hotkey, tray, overlay, and Windows 11 background input support were added in this fork. Original MIT copyright and license notices are preserved in [LICENSE](LICENSE).
+> **AeroVision** is a fork of [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT License). Native Windows 10/11 Liquid Glass UI (`AeroVision.exe`), interactive Dynamic Island, Skydive-style Companion Buddy with Bezier flight, multi-monitor screen draw overlay, full-screen UIA fast grounding, hybrid OS tools (`file`/`shell`/`clipboard`), WASAPI voice barge-in, Neural TTS, Windows Credential Manager key storage, and Win11 background input support were added in this fork. All original MIT copyright and license notices are preserved in [LICENSE](LICENSE).
 
-## Windows Quick Start (This Fork)
+## AeroVision Windows 快速开始
 
-详见 [clients/windows/README.md](clients/windows/README.md)。
+> **隐私与密钥说明**：本项目不包含任何内置 API Key，请使用你自己的 **Gemini API Key**（推荐，支持 `Gemini 4 Live` 实时音视频流）或 OpenAI / OpenRouter Key。所有密钥均加密保存在你本机的 **Windows 凭据管理器** 中，绝不写入明文文件。
 
-> **重要说明（Release 压缩包内容边界，非“解压即用”）**：
-> `dist\Freefall-Windows-x64.zip` **仅包含 Windows 原生客户端（`freefall-windows.exe`）**、许可证与说明文档，**不包含 Python Brain 后端，也不包含本地 Whisper 模型/服务端**。在干净目录单独运行 `--desktop` 会提示 `cannot find Python for the local brain`，请按下方步骤先安装 Python Brain 后端（如需离线语音转写，另装本地 Whisper）。
-
-1. **安装 Python Brain 后端（必装，推荐 `uv`）**：
+### 方式一：直接下载 Release（推荐）
+1. 前往 [Releases](https://github.com/zhengguoguo58-max/AeroVision/releases/latest) 下载 `AeroVision-Windows-x64.zip` 并解压到任意目录。
+2. 首次运行前，在解压目录打开 PowerShell 运行一次 Python 后端环境初始化（需 Python 3.11+ 或 [uv](https://docs.astral.sh/uv/)）：
    ```powershell
    uv venv --python ">=3.11" .venv
-   uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+   uv pip install --python .venv\Scripts\python.exe -e .
    ```
-   *(若在仓库目录之外运行 `freefall-windows.exe`，请先设置 `$env:FREEFALL_PYTHON = "<repo>\.venv\Scripts\python.exe"`，或先手动运行 `freefall serve`。)*
-2. **获取 Windows 客户端**：使用 `dist\Freefall-Windows-x64\freefall-windows.exe`，或从源码构建：
-   ```powershell
-   cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-windows --bin freefall-windows
-   ```
-3. **配置模型与语音转写后端（二选一）**：
-   - **云端 Key（存入 Windows 凭据管理器，绝不写进代码或明文文件）**：
-     ```powershell
-     .\dist\Freefall-Windows-x64\freefall-windows.exe --set-key OPENROUTER_API_KEY
-     .\dist\Freefall-Windows-x64\freefall-windows.exe --list-keys
-     ```
-   - **本地离线语音转写（可选，无 Key）**：另行下载 `whisper.cpp` 的 `whisper-server.exe` 与 `ggml-base.bin` 并启动：
-     ```powershell
-     whisper-server.exe --host 127.0.0.1 --port 8178 --inference-path /v1/audio/transcriptions -l auto -m ggml-base.bin
-     .venv\Scripts\python.exe -m freefall.cli serve --host 127.0.0.1 --port 8765 --stt whisper-local --stt-language zh
-     ```
-4. **启动 Windows 桌面模式**（托盘图标 + 透明防截屏状态胶囊 + `Ctrl+Space` 说话 + 离线 TTS + Job Object 托管本地 Brain）：
-   ```powershell
-   # 默认安全 Dry-run（仅规划不真点）
-   .\dist\Freefall-Windows-x64\freefall-windows.exe --desktop --mode dry-run --seconds 300
+   *(若使用标准 `python`：`python -m venv .venv; .\.venv\Scripts\pip.exe install -e .`)*
+3. 双击运行 **`AeroVision.exe`**（需 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)，Windows 11 通常已预装）。
+4. 在主界面右侧粘贴你的 **Gemini API Key** 并点击保存 → 选择 **接管操作（Drive）** + **Live 实时语音** → 点击 **启动 AeroVision**，主窗口会自动收起，直接开口说话即可！
 
-   # 单应用隐私后台模式（如仅限记事本，不移动鼠标）
-   .\dist\Freefall-Windows-x64\freefall-windows.exe --desktop --mode background --private notepad --seconds 300
+### 方式二：从源码构建
+```powershell
+git clone https://github.com/zhengguoguo58-max/AeroVision.git
+cd AeroVision
 
-   # Drive 模式（会先弹出置顶授权确认框，默认选“否”；连按两次 Esc 随时急停）
-   .\dist\Freefall-Windows-x64\freefall-windows.exe --desktop --mode drive --seconds 300
-   ```
+# 1. 安装 Python Brain 后端
+uv venv --python ">=3.11" .venv
+uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+
+# 2. 构建 Windows 原生引擎与 WPF 界面
+cargo build --release --manifest-path clients/Cargo.toml -p freefall-windows --bin freefall-windows
+dotnet build clients/windows-ui/FreefallUI.csproj -c Release
+
+# 3. 启动 AeroVision
+.\clients\windows-ui\bin\Release\net8.0-windows\AeroVision.exe
+```
+
+*(详见 [clients/windows/README.md](clients/windows/README.md) 了解更多命令行参数与离线本地 Whisper 配置。)*
 
 ---
 

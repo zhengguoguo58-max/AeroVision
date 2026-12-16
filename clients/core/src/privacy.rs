@@ -245,6 +245,57 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
     (table, truncated)
 }
 
+/// Build the numbered element table in full-screen mode (no single-app binding).
+/// Still drops secure/password fields and their subtrees, and nodes outside the frame.
+pub fn screen_element_table(roots: &[AxNode], frame: [u32; 2]) -> (Vec<AxElement>, bool) {
+    let mut found: Vec<(u8, &AxNode)> = Vec::new();
+    fn walk<'a>(n: &'a AxNode, frame: [u32; 2], out: &mut Vec<(u8, &'a AxNode)>) {
+        if n.secure {
+            return; // never expose password fields or their subtrees
+        }
+        let (cx, cy) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
+        let inside = cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
+        let group = if CONTROLS.contains(&n.role.as_str()) {
+            Some(if n.enabled { 0 } else { 1 })
+        } else if CONTENT.contains(&n.role.as_str()) {
+            Some(2)
+        } else {
+            None
+        };
+        if let (Some(g), true) = (group, inside) {
+            out.push((g, n));
+        }
+        for c in &n.children {
+            walk(c, frame, out);
+        }
+    }
+    for r in roots {
+        walk(r, frame, &mut found);
+    }
+    found.sort_by_key(|(g, n)| (*g, n.rect[1], n.rect[0]));
+    let truncated = found.len() > MAX_ELEMENTS;
+    let table = found
+        .into_iter()
+        .take(MAX_ELEMENTS)
+        .enumerate()
+        .map(|(i, (_, n))| AxElement {
+            n: Some(i as u32 + 1),
+            role: n.role.clone(),
+            title: n.title.clone(),
+            label: n.label.clone(),
+            placeholder: n.placeholder.clone(),
+            id: n.id.clone(),
+            value: n.value.clone(),
+            enabled: (!n.enabled).then_some(false),
+            x: n.rect[0],
+            y: n.rect[1],
+            w: n.rect[2],
+            h: n.rect[3],
+        })
+        .collect();
+    (table, truncated)
+}
+
 /// `client.state.frontmost_app`: the target's name when it is frontmost, else
 /// None. Another app's name never leaves the client.
 pub fn frontmost_for_wire(frontmost: Option<TargetBinding>, scope: &CaptureScope) -> Option<String> {

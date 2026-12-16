@@ -9,7 +9,15 @@
 //! system's own live indicator, next to the client's disclosure line.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static BORDER_REQUIRED: AtomicBool = AtomicBool::new(true);
+
+/// Toggle Windows 11's yellow WGC capture border (`GraphicsCaptureSession::SetIsBorderRequired`).
+pub fn set_border_required(required: bool) {
+    BORDER_REQUIRED.store(required, Ordering::SeqCst);
+}
 
 use freefall_client_core::backend::{Capture, Frame};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
@@ -125,6 +133,10 @@ impl Stream {
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
+        if !BORDER_REQUIRED.load(Ordering::SeqCst) {
+            // Supported on Windows 11 (build 20348+); silently ignored on older builds.
+            let _ = session.SetIsBorderRequired(false);
+        }
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
             pool,

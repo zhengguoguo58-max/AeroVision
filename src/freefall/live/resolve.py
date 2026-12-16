@@ -101,10 +101,49 @@ INTERACTIVE = (
 )
 
 
+CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+CJK_FILLER = (
+    "桌面上的",
+    "桌面上",
+    "桌面",
+    "文件夹",
+    "图标",
+    "按钮",
+    "输入框",
+    "搜索框",
+    "文本框",
+    "链接",
+    "标签页",
+    "菜单",
+    "窗口",
+    "页面",
+    "点击",
+    "双击",
+    "打开",
+    "那个",
+    "这个",
+    "一下",
+    "上的",
+    "里的",
+    "中的",
+    "的",
+)
+
+
+def _strip_cjk_filler(s: str) -> str:
+    cleaned = s
+    for f in CJK_FILLER:
+        cleaned = cleaned.replace(f, " ")
+    return cleaned.strip()
+
+
 def words(text: str) -> list[str]:
     out = []
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
+    lower = text.lower()
+    for w in re.findall(r"[a-z0-9]+", lower):
         out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    for seg in CJK_RE.findall(lower):
+        out.append(seg)
     return out
 
 
@@ -132,13 +171,29 @@ def describe(c: dict) -> str:
 
 
 def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
-    cw = set(words(candidate_text(c)))
+    raw_cand = candidate_text(c).lower()
+    cw = set(words(raw_cand))
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
-        hit = sum(
-            1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
-        )
+        hit = 0.0
+        for w in target_words:
+            if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2):
+                hit += 1.0
+            elif CJK_RE.fullmatch(w) and raw_cand:
+                # CJK substring or character-overlap match (e.g. "网页礼物" in "网页礼物 文件夹")
+                if w in raw_cand:
+                    hit += 1.0
+                else:
+                    cand_cjk = "".join(CJK_RE.findall(raw_cand))
+                    if cand_cjk:
+                        if cand_cjk in w and len(cand_cjk) >= 2:
+                            hit += 0.95
+                        else:
+                            common = sum(1 for ch in w if ch in cand_cjk)
+                            ratio = common / max(len(w), 1)
+                            if ratio >= 0.6:
+                                hit += ratio * 0.9
         s = hit / len(target_words)
     role = c.get("role", "")
     if roles:
@@ -160,7 +215,22 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     for t in toks:
         if t in ROLE_WORDS:
             roles = (roles or set()) | ROLE_WORDS[t]
-    content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
+    if any(k in target for k in ("输入框", "搜索框", "文本框")):
+        roles = (roles or set()) | TEXT_ROLES
+    elif any(k in target for k in ("按钮", "图标")):
+        roles = (roles or set()) | BUTTON_ROLES | {"AXCell", "AXRow", "AXImage", "AXStaticText"}
+    content: list[str] = []
+    for t in toks:
+        if t in STOP or t in ORDINALS or t in ROLE_WORDS:
+            continue
+        if CJK_RE.fullmatch(t):
+            stripped = _strip_cjk_filler(t)
+            if stripped:
+                content.extend(CJK_RE.findall(stripped))
+            else:
+                content.append(t)
+        else:
+            content.append(t)
     scored = [(score_candidate(content, roles, c), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
     if not scored:
@@ -228,12 +298,15 @@ class ProviderGrounder:
         ]
         text = ""
         self.calls += 1
-        async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=200):
+        async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=256):
             text += chunk
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
         self.output_tokens += getattr(t, "output_tokens", 0) or 0
-        for line in text.splitlines():
+        for raw_line in text.splitlines():
+            line = raw_line.strip().strip("`").strip()
+            if not line:
+                continue
             if grid:
                 p = parse_line(line, width=GRID + 1, height=GRID + 1)
                 p = grid_to_frame(p, frame.width, frame.height) if isinstance(p, Command) else p
@@ -326,12 +399,13 @@ class Resolver:
         except TimeoutError:
             pass  # The table can be truncated or the client may not push one.
 
-    async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
+    async def find(self, target: str, *, wait_s: float = 0.45) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
         then the grounder."""
         t0 = time.perf_counter()
         deadline = t0 + wait_s
         cands: list[dict] | None = None
+        empty_tries = 0
         while self.ax_query is not None:
             # A table can arrive while the client is answering ax.query.
             previous = self.elements.latest if self.elements is not None else None
@@ -343,6 +417,10 @@ class Resolver:
                 c, s = m
                 self.stats["ax"] += 1
                 return self._found(c, "ax", t0, s)
+            if not cands and self.elements is None:
+                empty_tries += 1
+                if empty_tries >= 1:
+                    break
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break

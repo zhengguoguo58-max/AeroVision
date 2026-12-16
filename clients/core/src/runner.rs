@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{Backends, MicInput, PttEvent, VoiceOut};
 use crate::fakes;
+use crate::plan::Mapping;
 use crate::privacy::{CaptureScope, TargetBinding};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, InkDrawEvent, Mode};
 use crate::session::{Client, ClientConfig, UserMonitor};
 use crate::transport::WsTransport;
 
@@ -32,6 +33,7 @@ pub struct Args {
     pub live: bool,
     pub desktop: bool,
     pub overlay: bool,
+    pub no_border: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -47,6 +49,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         live: false,
         desktop: false,
         overlay: false,
+        no_border: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -75,6 +78,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
                 a.speak = true;
             }
             "--overlay" => a.overlay = true,
+            "--no-overlay" => a.overlay = false,
+            "--no-border" => a.no_border = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -88,7 +93,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 pub const USAGE: &str =
-    "usage: [--fake] [--desktop] [--overlay] [--brain URL] [--text TEXT] [--voice] [--speak|--no-speak] [--live] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N]";
+    "usage: [--fake] [--desktop] [--overlay|--no-overlay] [--no-border] [--brain URL] [--text TEXT] [--voice] [--speak|--no-speak] [--live] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -164,6 +169,14 @@ pub struct VoiceHooks {
     pub voice: Option<Box<dyn VoiceOut>>,
     /// Desktop UI status callback `(state_kind, detail)` for the floating overlay.
     pub on_status: Option<Box<dyn FnMut(&str, &str)>>,
+    /// Screen draw command hook `(draw_line, frame_mapping)` for Guide mode drawings.
+    pub on_draw: Option<Box<dyn FnMut(&str, Mapping)>>,
+    /// Screen `ink.draw` event hook `(event, latest_frame_mapping)`.
+    pub on_ink: Option<Box<dyn FnMut(&InkDrawEvent, Option<Mapping>)>>,
+    /// Interactive risk-confirmation handler (returns true if user approved).
+    pub on_confirm: Option<Box<dyn FnMut(&str) -> bool>>,
+    /// Returns true when the user clicks the Stop button on the floating island.
+    pub poll_stop: Box<dyn FnMut() -> bool>,
     /// Desktop UI poll hook (returns true when user clicks Quit in the tray).
     pub poll_ui: Box<dyn FnMut() -> bool>,
     /// Explicit user consent for Drive mode (set only after OS consent dialog).
@@ -177,10 +190,27 @@ impl Default for VoiceHooks {
             mic: None,
             voice: None,
             on_status: None,
+            on_draw: None,
+            on_ink: None,
+            on_confirm: None,
+            poll_stop: Box::new(|| false),
             poll_ui: Box::new(|| false),
             drive_consent: false,
         }
     }
+}
+
+fn pcm16_rms(pcm: &[u8]) -> f32 {
+    let samples = pcm.len() / 2;
+    if samples == 0 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for chunk in pcm.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64;
+        sum += s * s;
+    }
+    (sum / samples as f64).sqrt() as f32
 }
 
 /// [`run`] with a real target and a user-input monitor.
@@ -212,6 +242,12 @@ pub fn run_with_voice(
     if let Some(v) = vhooks.voice.take() {
         c.set_voice_out(v);
     }
+    if let Some(cb) = vhooks.on_draw.take() {
+        c.set_on_draw(cb);
+    }
+    if let Some(cb) = vhooks.on_confirm.take() {
+        c.set_confirm_handler(cb);
+    }
     let created = c.start(Duration::from_secs(5))?;
     let mut out = vec![format!("session {} with {}", created.session, created.brain)];
     c.capture_once()?;
@@ -229,6 +265,7 @@ pub fn run_with_voice(
     let stay_open = a.voice || a.live || a.desktop;
     let mut ended = a.text.is_none() && !stay_open;
     let mut ptt_active = false;
+    let mut barge_in_frames: u8 = 0;
     let mut transcribing_since: Option<Instant> = None;
     let mut active_task_id: Option<String> = None;
     let mut said_in_active_task = false;
@@ -236,6 +273,13 @@ pub fn run_with_voice(
     while Instant::now() < deadline && !ended {
         if (vhooks.poll_ui)() {
             break;
+        }
+        if (vhooks.poll_stop)() {
+            let _ = c.interrupt_active();
+            if let Some(cb) = vhooks.on_status.as_mut() {
+                cb("idle", if a.live { "已暂停，随时继续说话" } else { "已停止" });
+            }
+            eprintln!("[live-state] listening");
         }
         c.poll_user()?;
         if c.stopped() {
@@ -294,11 +338,33 @@ pub fn run_with_voice(
         if (ptt_active || a.live)
             && let Some(mic) = vhooks.mic.as_mut()
         {
+            let speaking = a.live && c.is_speaking();
+            if !speaking {
+                barge_in_frames = 0;
+            }
             for chunk in mic.drain() {
+                if speaking {
+                    // Require 3 consecutive voiced frames (~60ms) above threshold to barge in:
+                    // blocks speaker echo & transient pops while staying responsive to normal speech.
+                    if pcm16_rms(&chunk) >= 1800.0 {
+                        barge_in_frames = barge_in_frames.saturating_add(1);
+                    } else {
+                        barge_in_frames = 0;
+                    }
+                    if barge_in_frames < 3 {
+                        continue;
+                    }
+                    barge_in_frames = 0;
+                    c.stop_speaking();
+                }
                 c.send_audio(&chunk)?;
             }
         }
-        let poll_ms = if ptt_active || a.live { 20 } else { 100 };
+        let poll_ms = if ptt_active || a.live || transcribing_since.is_some() || active_task_id.is_some() {
+            10
+        } else {
+            50
+        };
         match c.pump(Duration::from_millis(poll_ms))? {
             Some(BrainEvent::TaskUpdated(t)) => {
                 transcribing_since = None;
@@ -345,6 +411,46 @@ pub fn run_with_voice(
                     cb("speaking", &s.text);
                 }
                 eprintln!("[say] {}", s.text);
+            }
+            Some(BrainEvent::LiveState(ls)) if stay_open => {
+                if let Some(err) = ls.error.as_deref() {
+                    if let Some(cb) = vhooks.on_status.as_mut() {
+                        cb("error", err);
+                    }
+                    eprintln!("[error] live: {err}");
+                } else if ls.on {
+                    let detail = ls.provider.as_deref().unwrap_or("Gemini Live 实时流");
+                    if let Some(cb) = vhooks.on_status.as_mut() {
+                        cb("listening", detail);
+                    }
+                    eprintln!("[live-state] listening");
+                } else {
+                    if let Some(cb) = vhooks.on_status.as_mut() {
+                        cb("idle", "Live 已断开");
+                    }
+                    eprintln!("[live-state] idle");
+                }
+            }
+            Some(BrainEvent::LiveTranscript(lt)) if stay_open => {
+                let t = lt.text.trim();
+                if !t.is_empty() && lt.is_final {
+                    if lt.role == "user" {
+                        if let Some(cb) = vhooks.on_status.as_mut() {
+                            cb("working", t);
+                        }
+                        eprintln!("[transcript] {t}");
+                    } else {
+                        if let Some(cb) = vhooks.on_status.as_mut() {
+                            cb("speaking", t);
+                        }
+                        eprintln!("[say] {t}");
+                    }
+                }
+            }
+            Some(BrainEvent::InkDraw(ink)) if stay_open => {
+                if let Some(cb) = vhooks.on_ink.as_mut() {
+                    cb(&ink, c.latest_mapping());
+                }
             }
             Some(BrainEvent::Error(e)) if stay_open => {
                 transcribing_since = None;

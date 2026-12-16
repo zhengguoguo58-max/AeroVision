@@ -48,14 +48,14 @@ pub fn confirm_drive_consent(target: Option<&str>) -> bool {
         None => "your full desktop".into(),
     };
     let body = format!(
-        "Enable Freefall Drive mode for {scope}?\n\n\
-         • Freefall will move your real mouse pointer and send keyboard input.\n\
+        "Enable AeroVision Drive mode for {scope}?\n\n\
+         • AeroVision will move your real mouse pointer and send keyboard input.\n\
          • Press Esc twice within 1 second at any time to stop everything.\n\
          • Touching your mouse or keyboard immediately pauses the agent.\n\
-         • Note: Esc twice cannot reach Freefall while an administrator window has focus.\n\n\
+         • Note: Esc twice cannot reach AeroVision while an administrator window has focus.\n\n\
          Allow Drive mode for this session?"
     );
-    let title = to_wide("Freefall — Allow Drive Mode?");
+    let title = to_wide("AeroVision — Allow Drive Mode?");
     let text = to_wide(&body);
     // SAFETY: NUL-terminated UTF-16 strings passed to MessageBoxW.
     let res = unsafe {
@@ -173,7 +173,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(to_wide("Freefall (Hold Ctrl+Space)").as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(to_wide("AeroVision (Hold Ctrl+Space)").as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
@@ -186,7 +186,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, CMD_MODE_BACKGROUND, PCWSTR(to_wide("Mode: Background").as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, CMD_MODE_DRIVE, PCWSTR(to_wide("Mode: Drive (consent required)").as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(to_wide("Quit Freefall").as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(to_wide("Quit AeroVision").as_ptr()));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -212,7 +212,7 @@ fn tray_thread(tooltip: String, ready: Sender<Result<isize, String>>) {
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
-            PCWSTR(to_wide("Freefall Tray").as_ptr()),
+            PCWSTR(to_wide("AeroVision Tray").as_ptr()),
             WS_OVERLAPPED,
             0,
             0,

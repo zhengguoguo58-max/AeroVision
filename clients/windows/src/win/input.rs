@@ -19,13 +19,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
     GetWindowThreadProcessId, IsWindow, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WindowFromPoint,
+    SM_YVIRTUALSCREEN, SW_SHOWNORMAL, WindowFromPoint,
 };
+use windows::core::PCWSTR;
 
-use super::probe;
+use super::{fx, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
@@ -301,6 +303,63 @@ impl WinInput {
             )?;
         }
         let (screen, layout) = screen_and_layout();
+        // Smooth Skydive-style quadratic Bezier flight + Companion Buddy + click ripple.
+        if let Some((tx, ty)) = first_pointer_xy(events) {
+            let is_right = click_button_right(events);
+            if is_right.is_some() {
+                fx::notify_action(if is_right == Some(true) { "右键点击" } else { "点击" });
+            } else {
+                fx::notify_action("移动");
+            }
+            let mut cur = POINT::default();
+            if unsafe { GetCursorPos(&mut cur) }.is_ok() {
+                let sx = cur.x as f64;
+                let sy = cur.y as f64;
+                let dx = tx - sx;
+                let dy = ty - sy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist >= 16.0 {
+                    // Quadratic Bezier arc perpendicular to flight vector (matches macOS Flight.swift).
+                    let arc = (dist * 0.14).clamp(14.0, 68.0);
+                    let side = if dx >= 0.0 { -1.0 } else { 1.0 };
+                    let cx = (sx + tx) * 0.5 + (-dy / dist) * arc * side;
+                    let cy = (sy + ty) * 0.5 + (dx / dist) * arc * side;
+                    let steps = (18.0 + (dist / 1200.0).min(1.0) * 10.0).round() as usize;
+                    for i in 1..steps {
+                        let u = i as f64 / steps as f64;
+                        let ease = if u < 0.5 {
+                            4.0 * u * u * u
+                        } else {
+                            1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+                        };
+                        let omt = 1.0 - ease;
+                        let gx = omt * omt * sx + 2.0 * omt * ease * cx + ease * ease * tx;
+                        let gy = omt * omt * sy + 2.0 * omt * ease * cy + ease * ease * ty;
+                        fx::notify_move(gx.round() as i32, gy.round() as i32);
+                        let _ = keys::drive(
+                            &[PlannedEvent::MouseMove { x: gx, y: gy }],
+                            screen,
+                            &layout_fn(layout),
+                            &mut self.held,
+                            &mut send,
+                            &mut |_| {},
+                        );
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                }
+            }
+            fx::notify_move(tx.round() as i32, ty.round() as i32);
+            if let Some(right) = is_right {
+                fx::notify_click(tx.round() as i32, ty.round() as i32, right);
+            }
+        } else {
+            // Even for keyboard-only actions (type / press), pulse the Companion Buddy with a tag.
+            fx::notify_action("键盘输入");
+            let mut cur = POINT::default();
+            if unsafe { GetCursorPos(&mut cur) }.is_ok() {
+                fx::notify_move(cur.x, cur.y);
+            }
+        }
         keys::drive(
             events,
             screen,
@@ -311,6 +370,24 @@ impl WinInput {
         )?;
         Ok("hid-events")
     }
+}
+
+fn first_pointer_xy(events: &[PlannedEvent]) -> Option<(f64, f64)> {
+    for ev in events {
+        if let PlannedEvent::MouseMove { x, y } = *ev {
+            return Some((x, y));
+        }
+    }
+    None
+}
+
+fn click_button_right(events: &[PlannedEvent]) -> Option<bool> {
+    for ev in events {
+        if let PlannedEvent::MouseDown { button } = ev {
+            return Some(matches!(button, freefall_client_core::lines::Button::Right));
+        }
+    }
+    None
 }
 
 impl Input for WinInput {
@@ -348,5 +425,46 @@ impl Input for WinInput {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)
+    }
+
+    fn open(&mut self, target: &str) -> Result<&'static str, String> {
+        let raw = target.trim();
+        if raw.is_empty() || raw.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+            return Err("bad_command: empty or invalid open target".into());
+        }
+        let mapped = match raw.to_lowercase().as_str() {
+            "notepad" | "notepad.exe" | "记事本" | "記事本" => "notepad.exe",
+            "calculator" | "calc" | "calc.exe" | "计算器" | "計算機" => "calc.exe",
+            "paint" | "mspaint" | "mspaint.exe" | "画图" => "mspaint.exe",
+            "edge" | "msedge" | "microsoft edge" | "浏览器" => "msedge.exe",
+            "chrome" | "google chrome" => "chrome.exe",
+            "explorer" | "file explorer" | "资源管理器" | "文件资源管理器" => "explorer.exe",
+            "terminal" | "windows terminal" | "wt" | "终端" => "wt.exe",
+            "settings" | "设置" | "設定" => "ms-settings:",
+            _ => raw,
+        };
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = mapped.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: ShellExecuteW launches the target without invoking a command shell.
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err(format!("open failed for '{mapped}' (code {})", res.0 as isize));
+        }
+        // Visual Liquid Glass ripple at screen center when launching an app.
+        let cx = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } / 2;
+        let cy = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } / 2;
+        fx::notify_click(cx, cy, false);
+        // Give the launched window a moment to appear and take foreground focus.
+        std::thread::sleep(Duration::from_millis(450));
+        Ok("shell-execute")
     }
 }

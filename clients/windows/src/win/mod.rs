@@ -6,6 +6,8 @@ pub mod ax;
 pub mod brain;
 pub mod capture;
 pub mod cred;
+pub mod draw;
+pub mod fx;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;

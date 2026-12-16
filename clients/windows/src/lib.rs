@@ -151,6 +151,7 @@ fn maybe_handle_keys_cli(_args: &[String]) -> Option<i32> {
 #[cfg(windows)]
 fn real(a: &Args) -> Result<Vec<String>, String> {
     win::init()?;
+    win::capture::set_border_required(!a.no_border);
     let mut drive_consent = false;
     if a.mode == freefall_client_core::protocol::Mode::Drive {
         if !win::tray::confirm_drive_consent(a.private.as_deref()) {
@@ -196,7 +197,7 @@ fn real(a: &Args) -> Result<Vec<String>, String> {
     };
 
     let overlay = if a.overlay {
-        match win::overlay::Overlay::start("Freefall", "Hold Ctrl+Space to talk") {
+        match win::overlay::Overlay::start("AeroVision", "Hold Ctrl+Space to talk") {
             Ok(o) => Some(std::sync::Arc::new(o)),
             Err(e) => {
                 eprintln!("warning: overlay unavailable ({e})");
@@ -207,7 +208,7 @@ fn real(a: &Args) -> Result<Vec<String>, String> {
         None
     };
     let tray = if a.desktop {
-        match win::tray::Tray::start("Freefall — Hold Ctrl+Space to talk") {
+        match win::tray::Tray::start("AeroVision — Hold Ctrl+Space to talk") {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("warning: tray icon unavailable ({e})");
@@ -221,15 +222,109 @@ fn real(a: &Args) -> Result<Vec<String>, String> {
     let on_status: Option<Box<dyn FnMut(&str, &str)>> = overlay.as_ref().map(|ov| {
         let ov = ov.clone();
         Box::new(move |kind: &str, detail: &str| {
-            let (tone, title) = match kind {
-                "listening" => (win::overlay::PillTone::Listening, "Listening"),
-                "working" => (win::overlay::PillTone::Working, "Freefall"),
-                "speaking" => (win::overlay::PillTone::Speaking, "Speaking"),
-                "error" => (win::overlay::PillTone::Error, "Notice"),
-                _ => (win::overlay::PillTone::Idle, "Freefall"),
+            let (tone, title, fx_tone) = match kind {
+                "listening" => (win::overlay::PillTone::Listening, "Listening", 1u8),
+                "working" => (win::overlay::PillTone::Working, "AeroVision", 2u8),
+                "speaking" => (win::overlay::PillTone::Speaking, "Speaking", 3u8),
+                "error" => (win::overlay::PillTone::Error, "Notice", 4u8),
+                _ => (win::overlay::PillTone::Idle, "AeroVision", 0u8),
             };
+            win::fx::notify_tone(fx_tone);
             ov.set_status(tone, title, detail);
         }) as Box<dyn FnMut(&str, &str)>
+    });
+
+    let on_draw: Option<Box<dyn FnMut(&str, freefall_client_core::plan::Mapping)>> = if a.overlay {
+        Some(Box::new(|line: &str, m: freefall_client_core::plan::Mapping| {
+            let sx = (m.region[2] / m.frame[0].max(1) as f64) as f32;
+            let sy = (m.region[3] / m.frame[1].max(1) as f64) as f32;
+            win::draw::handle_draw_line(line, sx, sy, m.region[0] as f32, m.region[1] as f32);
+        }))
+    } else {
+        None
+    };
+
+    let on_ink: Option<
+        Box<dyn FnMut(&freefall_client_core::protocol::InkDrawEvent, Option<freefall_client_core::plan::Mapping>)>,
+    > = if a.overlay {
+        Some(Box::new(
+            |ink: &freefall_client_core::protocol::InkDrawEvent,
+             mapping: Option<freefall_client_core::plan::Mapping>| {
+                let (sx, sy, ox, oy) = mapping
+                    .map(|m| {
+                        (
+                            (m.region[2] / m.frame[0].max(1) as f64) as f32,
+                            (m.region[3] / m.frame[1].max(1) as f64) as f32,
+                            m.region[0] as f32,
+                            m.region[1] as f32,
+                        )
+                    })
+                    .unwrap_or((1.0, 1.0, 0.0, 0.0));
+                let ttl = ink.ttl_ms.unwrap_or(1400);
+                let color = ink.color.as_deref();
+                let p = &ink.params;
+                let f = |k: &str| p.get(k).and_then(|v| v.as_f64()).map(|v| v as f32);
+                match ink.shape.as_str() {
+                    "clear" => win::draw::clear(),
+                    "circle" => {
+                        if let (Some(x), Some(y)) = (f("x"), f("y")) {
+                            let w = f("w").unwrap_or(32.0);
+                            let h = f("h").unwrap_or(32.0);
+                            let cx = ox + (x + w * 0.5) * sx;
+                            let cy = oy + (y + h * 0.5) * sy;
+                            let r = (w.max(h) * 0.5 * ((sx + sy) * 0.5)).max(14.0);
+                            win::draw::add_shape(
+                                win::draw::DrawShape::Circle {
+                                    x: cx,
+                                    y: cy,
+                                    r,
+                                    label: None,
+                                },
+                                color,
+                                ttl,
+                            );
+                        }
+                    }
+                    "rect" | "box" | "highlight" => {
+                        if let (Some(x), Some(y), Some(w), Some(h)) = (f("x"), f("y"), f("w"), f("h")) {
+                            win::draw::add_shape(
+                                win::draw::DrawShape::Rect {
+                                    x: ox + x * sx,
+                                    y: oy + y * sy,
+                                    w: (w * sx).max(12.0),
+                                    h: (h * sy).max(12.0),
+                                    label: None,
+                                },
+                                color,
+                                ttl,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        ))
+    } else {
+        None
+    };
+
+    let on_confirm: Option<Box<dyn FnMut(&str) -> bool>> = overlay.as_ref().map(|ov| {
+        let ov = ov.clone();
+        Box::new(move |summary: &str| ov.request_confirm(summary, std::time::Duration::from_secs(20)))
+            as Box<dyn FnMut(&str) -> bool>
+    });
+
+    let ov_stop = overlay.clone();
+    let poll_stop: Box<dyn FnMut() -> bool> = Box::new(move || {
+        let Some(ref ov) = ov_stop else { return false };
+        let mut stopped = false;
+        for act in ov.drain_actions() {
+            if act == win::overlay::OverlayAction::Stop {
+                win::draw::clear();
+                stopped = true;
+            }
+        }
+        stopped
     });
 
     let mut overlay_visible = true;
@@ -261,6 +356,10 @@ fn real(a: &Args) -> Result<Vec<String>, String> {
         mic,
         voice,
         on_status,
+        on_draw,
+        on_ink,
+        on_confirm,
+        poll_stop,
         poll_ui,
         drive_consent,
     };
@@ -276,10 +375,17 @@ fn real(a: &Args) -> Result<Vec<String>, String> {
             Err(e) => eprintln!("Speaker: unavailable ({e})"),
         }
     }
+    if a.overlay {
+        win::fx::start();
+        win::draw::start();
+    }
     if a.voice && !a.live {
         eprintln!("Push-to-talk ready: hold Ctrl+Space to speak, release to send.");
     }
-    runner::run_with_voice(CLIENT_NAME, a, backends, hooks, vhooks)
+    let res = runner::run_with_voice(CLIENT_NAME, a, backends, hooks, vhooks);
+    win::draw::stop();
+    win::fx::stop();
+    res
 }
 
 #[cfg(not(windows))]

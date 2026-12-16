@@ -74,6 +74,8 @@ pub struct Client<T: Transport> {
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
     voice: Option<Box<dyn VoiceOut>>,
+    on_draw: Option<Box<dyn FnMut(&str, Mapping)>>,
+    on_confirm: Option<Box<dyn FnMut(&str) -> bool>>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -103,6 +105,8 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             voice: None,
+            on_draw: None,
+            on_confirm: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -203,6 +207,32 @@ impl<T: Transport> Client<T> {
     /// Attach a voice output engine for offline TTS (`say`) and Live voice (`0x03`).
     pub fn set_voice_out(&mut self, voice: Box<dyn VoiceOut>) {
         self.voice = Some(voice);
+    }
+
+    pub fn set_on_draw(&mut self, cb: Box<dyn FnMut(&str, Mapping)>) {
+        self.on_draw = Some(cb);
+    }
+
+    pub fn set_confirm_handler(&mut self, cb: Box<dyn FnMut(&str) -> bool>) {
+        self.on_confirm = Some(cb);
+    }
+
+    pub fn latest_mapping(&self) -> Option<Mapping> {
+        self.frames.back().map(|(_, m)| *m)
+    }
+
+    /// Soft user interrupt (e.g. clicking the Stop button on the floating island):
+    /// silences voice, releases any held keys, and tells the brain to cancel the current turn.
+    pub fn interrupt_active(&mut self) -> Result<(), String> {
+        self.stop_speaking();
+        let released = self.release_input();
+        let nack = InputNack {
+            scope: NackScope::UserInput,
+            cmd_ids: std::mem::take(&mut self.in_flight),
+            released,
+        };
+        self.send(ev::INPUT_NACK, &nack)?;
+        Ok(())
     }
 
     /// Speak a text line via the attached voice output engine (if any).
@@ -374,7 +404,13 @@ impl<T: Transport> Client<T> {
                 self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped {
+                    false
+                } else if let Some(cb) = self.on_confirm.as_mut() {
+                    cb(&r.summary)
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -385,11 +421,16 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
-                // Only the bound target's elements; without one, nothing (no other app is read).
+                // Private mode: strictly only the bound target's elements.
+                // Full-screen mode: foreground window + desktop icons + taskbar (no password fields).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
                         (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
+                    }
+                    (None, Some(m)) => {
+                        let tree = self.b.ax.screen_tree(m.region, m.frame).unwrap_or_default();
+                        (privacy::screen_element_table(&tree, m.frame).0, Some(m.frame))
                     }
                     _ => (Vec::new(), None),
                 };
@@ -407,7 +448,11 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::InkDraw(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -438,6 +483,26 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::NoInput { ref verb } = line {
+            if matches!(
+                verb.as_str(),
+                "circle" | "box" | "highlight" | "rect" | "arrow" | "line" | "step" | "label" | "card" | "text"
+                    | "answer" | "clear" | "erase"
+            ) {
+                if let Some(cb) = self.on_draw.as_mut() {
+                    let mapping = c
+                        .frame_seq
+                        .or(c.seq)
+                        .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m))
+                        .or_else(|| self.frames.back().map(|(_, m)| *m));
+                    if let Some(m) = mapping {
+                        cb(&c.line, m);
+                        return Ok(json!({ "via": "draw" }));
+                    }
+                }
+            }
+            return Ok(json!({ "via": "noop" }));
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -454,6 +519,9 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
+            if self.cfg.mode != Mode::DryRun {
+                eprintln!("[action] open {target}");
+            }
             return self.open(target);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
@@ -468,6 +536,7 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        eprintln!("[action] {}", c.line.trim());
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
@@ -522,9 +591,9 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; live modes
+    /// delegate to the platform backend (`Input::open`).
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -534,7 +603,8 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let via = self.b.input.open(name)?;
+        Ok(json!({ "via": via }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
