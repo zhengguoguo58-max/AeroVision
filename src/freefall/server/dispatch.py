@@ -47,29 +47,38 @@ def crop_png(frame, a):
     return dict(png=base64.b64encode(buf.getvalue()).decode("ascii"), width=crop.width, height=crop.height)
 
 
-def stale(cmd, frame, latest, now):
-    if cmd.verb in ELEMENT_REF_VERBS:
-        return False  # the client re-reads the element itself before acting
-    point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+def target_changed(frame, latest, x, y, x2=None, y2=None):
+    """Compare the actual grounding image to current pixels, including the capture mapping."""
+    if frame is None or latest is None:
+        return True
+    if latest is frame:
         return False
-    if (frame.width, frame.height, frame.meta.get("display")) != (
-        latest.width,
-        latest.height,
-        latest.meta.get("display"),
+    if (frame.width, frame.height) != (latest.width, latest.height) or any(
+        frame.meta.get(k) != latest.meta.get(k) for k in ("display", "region", "scale")
     ):
         return True
     if frame.jpeg == latest.jpeg:
         return False
-    x, y = point["x"], point["y"]
-    u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
-    box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
+    u, v = (x, y) if x2 is None else (x2, y2)
+    box = (min(x, u) - 20, min(y, v) - 14, max(x, u) + 21, max(y, v) + 15)
 
     def pixels(f):
         with Image.open(BytesIO(f.jpeg)) as im:
             return im.crop(box).tobytes()
 
-    return pixels(frame) != pixels(latest)
+    try:
+        return pixels(frame) != pixels(latest)
+    except (OSError, ValueError):
+        return True
+
+
+def stale(cmd, frame, latest, now, *, strict=False):
+    if cmd.verb in ELEMENT_REF_VERBS:
+        return False  # the client re-reads the element itself before acting
+    point = target(cmd, frame)
+    if not point or latest is frame or (not strict and now - frame.t <= 1.5):
+        return False
+    return target_changed(frame, latest, point["x"], point["y"], cmd.args.get("x2"), cmd.args.get("y2"))
 
 
 class WireGate(SafetyGate):
@@ -149,6 +158,7 @@ class WireSink(Executor):
         self.s = session
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
+        self.live_source = None
         self.clipboard_said = False
 
     async def execute(self, cmd, frame):
@@ -194,6 +204,8 @@ class WireSink(Executor):
             # The client resolves #N in this table and re-reads the element.
             item["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
         await s.label("Working")
+        if self.live_source is not None and stale(cmd, self.live_source, s.ring.newest(), s.clock.now(), strict=True):
+            return ExecResult(cmd, error="stale_target")
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")

@@ -374,6 +374,26 @@ fn escape_twice_releases_what_the_agent_holds() {
 }
 
 #[test]
+fn wait_delays_the_ack_and_can_be_interrupted_without_posting_the_tail() {
+    let (mut c, mut brain, h) = drive_session();
+    let start = std::time::Instant::now();
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "wait 40")]));
+    assert!(start.elapsed() >= Duration::from_millis(40));
+    assert_eq!(r[0]["observed"]["via"], "wait");
+    c.set_user_monitor(monitor(vec![vec![], vec![CLICK]]));
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c2", "wait 500"), cmd("c3", "press a")]}),
+    );
+    c.pump(T).unwrap();
+    brain.expect("computer.input.nack");
+    let result = brain.expect("computer.command.results");
+    assert_eq!(result["results"][0]["ok"], false);
+    assert_eq!(result["results"][1]["ok"], false);
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
 fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
     let (mut c, mut brain, h) = drive_session();
     // Nothing before c1; the user clicks before c2.

@@ -457,6 +457,8 @@ def parse_line(
     if verb == "press":
         if not tokens:
             return bad("press needs KEY[+KEY]")
+        if "+" not in rest and len(tokens) != 1:
+            return bad("press needs one key or a + separated chord")
         combo = parse_combo(rest.replace(" ", "")) if "+" in rest else parse_combo(tokens[0])
         if combo is None:
             return bad(f"unknown key in {rest!r}")

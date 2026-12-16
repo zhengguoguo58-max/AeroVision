@@ -15,8 +15,8 @@ use windows::core::{GUID, PWSTR, w};
 
 use crate::frame::{Bgra, to_bgr24};
 
-/// Same quality as the macOS client's frames.
-pub const QUALITY: f32 = 0.7;
+/// Preserve the fine strokes of small toolbar labels on the Windows desktop.
+pub const QUALITY: f32 = 0.82;
 
 pub struct Jpeg {
     factory: IWICImagingFactory,

@@ -60,6 +60,36 @@ def test_match_ax_targets_and_ordinals():
     assert get("send button") is None
 
 
+def win_control(role, title, x=40, y=20, **props):
+    return dict(role=role, title=title, x=x, y=y, w=60, h=20, **props)
+
+
+def test_windows_roles_exact_names_enabled_and_unambiguous_cells():
+    button = win_control("button", "合并居中")
+    assert match_ax("合并居中按钮", [button])[0] is button
+    assert match_ax("合并居中", [win_control("button", "合并")]) is None
+    assert match_ax("合并", [button, win_control("button", "合并", y=60)])[0]["title"] == "合并"
+    assert match_ax("合并居中", [button, dict(button, x=300)]) is None
+    assert match_ax("合并居中", [dict(button, enabled=False, y=0), button])[0] is button
+    assert match_ax("合并居中", [dict(button, enabled=False)]) is None
+    field = win_control("field", "搜索")
+    assert match_ax("搜索框", [field])[0] is field
+    assert match_ax("Search field", [win_control("field", "Search")])
+    wrong = [win_control("cell", "A10"), win_control("field", "名称框", value="A1")]
+    correct = win_control("cell", "A1", y=140)
+    assert match_ax("A1", wrong) is None
+    assert match_ax("A1", wrong + [correct])[0] is correct
+    assert match_ax("A1单元格", wrong + [correct])[0] is correct
+
+
+def test_live_local_choice_never_guesses_the_only_unrelated_item():
+    from freefall.decide.local import LocalDecider
+
+    query = AsyncMock(return_value=[win_control("button", "取消")])
+    resolver = Resolver(query, None, lambda: None, chooser=LocalDecider())
+    assert asyncio.run(resolver.find("合并居中", wait_s=0)) is None
+
+
 def test_voiced_and_resample():
     assert voiced(tone(0.04)) and not voiced(silence(0.04))
     out = resample_pcm16(tone(0.1), 24000, 16000)
@@ -411,6 +441,359 @@ def test_act_rejects_raw_coordinates_and_unknown_refs():
     assert by_ref["ok"] and near["ok"]
 
 
+def test_live_batch_preflight_no_truncation_or_partial_syntax_failures():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        try:
+            agent = s.live
+            s.live_act = AsyncMock(side_effect=lambda lines, **kw: [lines[0] + " (ok)"])
+            for bad in ("press left windonw", "press menu merge items", "click 530 165", "click @t5", "drag @'A1' 1 2"):
+                reply = await agent.tool_act(["press tab", bad])
+                assert not reply["ok"] and not reply["done"] and reply["step"] == 2
+            assert not (await agent.tool_act(["press tab"] * 33))["ok"]
+            assert not (await agent.tool_draw(["clear"] * 13))["ok"]
+            s.live_act.assert_not_awaited()
+            reply = await agent.tool_act(["press tab"] * 16)
+            assert reply["ok"] and len(reply["done"]) == s.live_act.await_count == 16
+            literal = 'type "contact @t1"'
+            assert (await agent.tool_act([literal]))["ok"]
+            s.live_act.assert_awaited_with([literal])
+            async with agent.act_lock:
+                assert "busy" in (await agent.tool_act(["press tab"]))["error"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_spreadsheet_drag_and_ref_follow_moving_cells():
+    async def run():
+        s, _ = local_session()
+        cells = [win_control("cell", "A1"), win_control("cell", "E1", x=440)]
+        s.ax_query = AsyncMock(return_value=cells)
+        await s.live_start()
+        try:
+            agent = s.live
+            key = (await agent.tool_find("A1"))["ref"]
+            cells[0]["x"] = 140
+            r = await agent.tool_act([f'drag_and_drop @{key} @"E1"'])
+            assert r["ok"] and r["done"][0].startswith("drag 170 30 470 30")
+            assert not (await agent.tool_act(["drag 170 30 750 30"]))["ok"]
+            r = await agent.tool_act(['scroll @"E1" 0 5'])
+            assert r["done"][0].startswith("scroll 470 30 0 5")
+            assert (await agent.tool_act(['click @"A1"']))["ok"]
+            assert (await agent.tool_act(['click @"A1"']))["ok"]
+            repeat = await agent.tool_act(['click @"A1"'])
+            assert not repeat["ok"] and not repeat["done"] and "without visible progress" in repeat["error"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_windows_spreadsheet_drag_uses_one_snapshot_and_validates_both_cells():
+    from freefall.live.resolve import ProviderGrounder
+
+    class Stub:
+        coordinate_space = "norm1000"
+        reply = "drag 100 200 600 200"
+
+        async def stream(self, msgs, images=None, max_tokens=0):
+            self.prompt = msgs[-1].content
+            yield self.reply
+
+    async def run():
+        s, _ = local_session()
+        s.platform = "windows"
+        s.ax_query = AsyncMock(return_value=[])
+        await s.live_start()
+        try:
+            g = s.live.resolver.grounder = ProviderGrounder.__new__(ProviderGrounder)
+            g.provider, g.name, g.calls, g.input_tokens, g.output_tokens = Stub(), "gemini:stub", 0, 0, 0
+            s.live_act = AsyncMock(side_effect=lambda lines, **kw: [lines[0] + " (ok)"])
+            lines = ['drag @"A1" @"H1"']
+            r = await s.live.tool_act(lines)
+            assert r["ok"] and g.calls == 1 and s.ax_query.await_count == 1
+            assert "A1" in g.provider.prompt and "H1" in g.provider.prompt
+            assert len(r["lookups"]) == 1 and r["done"] == ["drag 128 166 768 166 (ok)"]
+            for bad in [
+                "click 100 200",
+                "drag 100 200 1001 200",
+                "drag 100 200 600 400",
+                "drag 100 200 100 200",
+                "drag 600 200 100 200",
+            ]:
+                g.provider.reply = bad
+                r = await s.live.tool_act(lines)
+                assert not r["ok"] and not r["done"] and r["lookups"][0]["via"] == "failed"
+            s.ax_query.return_value = [win_control("cell", "A1")]
+            g.provider.reply = "drag 100 200 600 200"
+            r = await s.live.tool_act(lines)
+            assert not r["ok"] and "disagree" in r["error"]
+            assert s.live_act.await_count == 1
+            calls = g.calls
+            s.ax_query.return_value = [win_control("cell", "A1"), win_control("cell", "H1", x=440)]
+            s.ax_query.reset_mock()
+            r = await s.live.tool_act(lines)
+            assert r["ok"] and r["lookups"][0]["via"] == "ax"
+            assert g.calls == calls and s.ax_query.await_count == 1
+            s.ax_query.return_value = [win_control("button", "Other")]
+            s.ax_query.reset_mock()
+            g.provider.reply = "click 100 200"
+            assert (await s.live.tool_act(['click @"A1"']))["ok"]
+            assert s.ax_query.await_count == 1 and g.calls == calls + 1
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_block_identical_row_on_same_sheet_before_second_lookup():
+    async def run():
+        s, _ = local_session()
+        s.platform = "windows"
+        s.ax_query = AsyncMock(return_value=[win_control("cell", "A1")])
+        await s.live_start()
+        try:
+            agent = s.live
+            s.local, s.mode = False, "drive"
+            s.emit = AsyncMock()
+            s.live_act = AsyncMock(side_effect=lambda lines, **kw: [lines[0] + " (ok)"])
+            agent._observe = AsyncMock(return_value=s.ring.newest())
+            lines = ['click @"A1"', 'type "first"', "press tab", 'type "second"']
+            assert (await agent.tool_act(lines))["ok"]
+            phases = [c.kwargs["phase"] for c in s.emit.await_args_list if c.args[0] == "live.activity"]
+            assert phases == ["locating", "executing", "finished"]
+            duplicate = await agent.tool_act(lines)
+            assert duplicate["duplicate"] and not duplicate["ok"] and not duplicate["done"]
+            assert s.ax_query.await_count == 1 and s.live_act.await_count == 4
+            previous = agent.last_row
+            agent.last_row = (previous[0], previous[1] - 21, *previous[2:])
+            assert not agent._recent_row(previous[0], s.ring.newest())
+            agent.last_row = previous
+            white = BytesIO()
+            Image.new("RGB", (1280, 831), "white").save(white, "JPEG")
+            s.ring.push(Frame(white.getvalue(), 1280, 831, s.clock.now()))
+            assert (await agent.tool_act(lines))["ok"]
+            assert s.ax_query.await_count == 2 and s.live_act.await_count == 8
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_timeout_and_cancellation_end_lookup_without_sending_input(monkeypatch):
+    async def run():
+        s, _ = local_session()
+        s.platform = "windows"
+        s.ax_query = AsyncMock(return_value=[])
+        await s.live_start()
+        try:
+            s.emit, s.live_act = AsyncMock(), AsyncMock()
+            entered = asyncio.Event()
+
+            async def wait(target, frame):
+                entered.set()
+                await asyncio.Event().wait()
+
+            grounder = s.live.resolver.grounder = Mock()
+            grounder.name = "gemini:stub"
+            grounder.locate = wait
+            monkeypatch.setattr("freefall.live.resolve.LIVE_VISION_TIMEOUT", 0.02)
+            lines = ['click @"A1"']
+            result = await s.live.tool_act(lines)
+            assert not result["ok"] and "timed out" in result["error"]
+            monkeypatch.setattr("freefall.live.resolve.LIVE_VISION_TIMEOUT", 5.0)
+            entered.clear()
+            task = asyncio.create_task(s.live.tool_act(lines))
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not s.live.act_lock.locked() and s.live.active_batch is None
+            phases = [c.kwargs["phase"] for c in s.emit.await_args_list if c.args[0] == "live.activity"]
+            assert phases == ["locating", "failed", "locating", "cancelled"]
+            s.live_act.assert_not_awaited()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_busy_reports_progress_without_repeating_input():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        try:
+            replies = []
+
+            async def send(lines):
+                replies.append(await s.live.tool_act(["press tab"]))
+                return [lines[0] + " (ok)"]
+
+            s.live_act = AsyncMock(side_effect=send)
+            r = await s.live.tool_act(['type "private"', "press tab"])
+            assert r["ok"] and s.live_act.await_count == 2
+            assert all(not b["ok"] and not b["done"] for b in replies)
+            assert replies[0]["active"] == {"action": "type", "step": 1, "completed": 0, "total": 2}
+            assert replies[1]["active"] == {"action": "press", "step": 2, "completed": 1, "total": 2}
+            assert s.live.active_batch is None
+            assert r["dispatch_ms"] >= 0 and r["other_ms"] >= 0
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_visual_lookup_retries_changed_pixels_and_never_replays_an_old_point():
+    async def run():
+        s, _ = local_session()
+        s.capabilities.clear()
+        await s.live_start()
+        try:
+            a = s.live
+            grounder = a.resolver.grounder = Mock()
+            grounder.name = "stub"
+            white = BytesIO()
+            Image.new("RGB", (1280, 831), "white").save(white, "JPEG")
+            frames = [white.getvalue(), jpeg()]
+
+            async def locate(target, frame):
+                if frame.seq == 1:
+                    s.ring.push(Frame(frames[0], 1280, 831, s.clock.now()))
+                    return (100, 100)
+                return (500, 100)
+
+            grounder.locate = AsyncMock(side_effect=locate)
+            s.live_act = AsyncMock(side_effect=lambda lines, **kw: [lines[0] + " (ok)"])
+            r = await a.tool_act(['click @"标记"'])
+            assert r["ok"] and grounder.locate.await_count == 2
+            assert [entry["attempt"] for entry in r["lookups"]] == [1, 2]
+            assert r["lookups"][0]["stale"] and "stale" not in r["lookups"][1]
+            s.live_act.assert_awaited_once_with(["click 500 100"], source_frame=s.ring.newest())
+
+            async def changing(target, frame):
+                s.ring.push(Frame(frames[(frame.seq + 1) % 2], 1280, 831, s.clock.now()))
+                return (500, 100)
+
+            grounder.locate = AsyncMock(side_effect=changing)
+            r = await a.tool_act(['click @"标记"'])
+            assert not r["ok"] and "target changed" in r["error"] and s.live_act.await_count == 1
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_stale_check_is_strict_after_confirmation():
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import WireSink
+
+    async def run():
+        s, _ = local_session()
+        s.local = False
+        s.cmd_id = "c1"
+        s.request = AsyncMock()
+        sink = WireSink(s)
+        sink.live_source = s.ring.newest()
+        # The same pixels with a moved capture region are also stale.
+        now = s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now(), meta={"region": [5, 0, 1280, 831]}))
+        reply = await sink.execute(parse_line("click 100 100"), now)
+        assert reply.error == "stale_target"
+        s.request.assert_not_awaited()
+        await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_check_reports_uncertainty_and_verifies_expect_on_new_frame():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        try:
+            a = s.live
+            assert (await a.tool_check("已合并吗？"))["answer"] == "unknown"
+            a.decider = Mock()
+            a.decider.decide = AsyncMock(return_value=[Mock(probability=0.5)])
+            assert (await a.tool_check())["answer"] == "unknown"
+            a._observe = AsyncMock(return_value=None)
+            r = await a.tool_act(["press tab"], expect="已选中吗？")
+            assert not r["ok"] and len(r["done"]) == 1 and r["check"]["answer"] == "unknown"
+            assert a.decider.decide.await_count == 1
+            a._observe = AsyncMock(return_value=s.ring.newest())
+            a.decider.decide.return_value = [Mock(probability=0.9)]
+            assert (await a.tool_act(["press tab"], expect="已选中吗？"))["ok"]
+            a.decider.decide.return_value = [Mock(probability=0.1)]
+            r = await a.tool_act(["press tab"], expect="已选中吗？")
+            assert not r["ok"] and r["check"]["answer"] == "no"
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_visual_check_uses_configured_vision_only_with_a_fresh_frame():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        try:
+            agent = s.live
+            provider = Mock(supports_images=True)
+            provider.name = "fixture"
+            seen = []
+
+            async def stream(messages, images, max_tokens):
+                seen.append(images[0].seq)
+                yield '{"answers":[{"name":"check","probability":0.98}]}'
+
+            provider.stream = stream
+            agent.resolver.grounder = Mock(provider=provider)
+            s.platform, s.local, s.mode = "windows", False, "drive"
+            s.live_act = AsyncMock(return_value=["press tab (ok)"])
+
+            async def refresh():
+                await asyncio.sleep(0.12)
+                s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now()))
+
+            _, result = await asyncio.gather(refresh(), agent.tool_act(["press tab"], expect="已选中吗？"))
+            assert result["ok"] and result["check"]["answer"] == "yes" and seen == [2]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_sends_small_post_input_changes_even_when_thumbnail_is_unchanged():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        try:
+            a = s.live
+            a.frame_gap = lambda: 0
+            sent = asyncio.Event()
+
+            async def send(frame, note):
+                sent.set()
+                return True
+
+            a.backend.send_frame = send
+            await asyncio.wait_for(sent.wait(), 1)
+            sent.clear()
+            a.last_act_t = s.clock.now()
+            image = Image.new("RGB", (1280, 831), "black")
+            image.putpixel((50, 50), (255, 255, 255))
+            buf = BytesIO()
+            image.save(buf, "JPEG", quality=95)
+            s.ring.push(Frame(buf.getvalue(), image.width, image.height, a.last_act_t + 0.2))
+            await asyncio.wait_for(sent.wait(), 1)
+            assert a.metrics.frames_sent == 2
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_draw_tool_draws_at_found_targets_and_never_acts():
     async def run():
         s, _ = local_session()
@@ -515,6 +898,10 @@ def test_grounder_follows_the_provider_coordinate_space():
     px = Stub("pixels", "click 500 500")
     assert asyncio.run(grounder(px).locate("Search", frame)) == (500, 500)
     assert "1000x800" in px.prompt
+    strip = Stub("pixels", "click 40 50")
+    assert asyncio.run(grounder(strip).locate("底部任务栏：开始", frame)) == (40, 650)
+    assert "1000x200" in strip.prompt
+    assert asyncio.run(grounder(grid).locate("顶部工具栏：合并居中", frame)) == (500, 133)
 
 
 def test_act_failed_ignores_words_inside_the_command():
@@ -732,12 +1119,16 @@ def test_live_agent_cancels_inflight_tool_on_tool_cancel():
         agent: LiveAgent = s.live
         agent.tool_act = slow_act  # type: ignore[method-assign]
         agent.backend.send_tool_result = AsyncMock()  # type: ignore[method-assign]
+        await agent._on_event(LiveEvent("activity", active=False))
         await agent._on_event(LiveEvent("tool_call", call_id="c1", name="act", args={"lines": ["wait 100"]}))
         await asyncio.wait_for(started.wait(), 1)
         await agent._on_event(LiveEvent("tool_cancel", args={"ids": ["c1"]}))
         await asyncio.wait_for(cancelled.wait(), 1)
         await asyncio.sleep(0)
         assert agent.backend.send_tool_result.await_count == 0
+        cancelled_entry = next(e for e in agent.trace if e.get("tool") == "act")
+        assert cancelled_entry["args"] == {} and cancelled_entry["result"]["cancelled"]
+        assert cancelled_entry["since_last_speech_end_ms"] >= 0
         await s.live_stop()
 
     asyncio.run(run())

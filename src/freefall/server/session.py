@@ -938,7 +938,7 @@ class Session:
         await self.live_stop()
         await self.stop(False)
 
-    async def live_act(self, lines):
+    async def live_act(self, lines, *, source_frame=None):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
 
         Takes the one acting turn before the first await. Otherwise a typed
@@ -955,7 +955,9 @@ class Session:
                 return ["denied: " + DryRunOnly.MESSAGE]
             await self.fresh()
             try:
-                return await self.brain().raw(lines)
+                brain = self.brain()
+                brain.executor.live_source = source_frame
+                return await brain.raw(lines)
             finally:
                 await self.label("Listening")
         finally:

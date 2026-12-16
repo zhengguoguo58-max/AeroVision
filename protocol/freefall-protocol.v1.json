@@ -459,7 +459,10 @@
     "LiveActivity": {
       "x-events": ["live.activity"], "x-direction": "brain-to-client", "x-swift": "LiveActivity",
       "type": "object", "required": ["who", "active"], "additionalProperties": false,
-      "properties": {"who": {"enum": ["user", "agent"]}, "active": {"type": "boolean"}, "interrupted": {"type": "boolean"}},
+      "properties": {
+        "who": {"enum": ["user", "agent"]}, "active": {"type": "boolean"}, "interrupted": {"type": "boolean"},
+        "phase": {"enum": ["locating", "executing", "checking", "finished", "failed", "cancelled"]}
+      },
       "examples": [{"who": "agent", "active": false, "interrupted": true}]
     },
     "AXQuery": {

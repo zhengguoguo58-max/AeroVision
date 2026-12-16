@@ -12,11 +12,12 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, IDI_APPLICATION, IDYES, LoadIconW, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST,
-    MB_YESNO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW, WINDOW_EX_STYLE, WS_OVERLAPPED,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
+    IDI_APPLICATION, IDYES, LR_DEFAULTCOLOR, LoadIconW, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST, MB_YESNO,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW, WINDOW_EX_STYLE, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -196,6 +197,61 @@ unsafe fn show_context_menu(hwnd: HWND) {
     }
 }
 
+const APP_ICO_BYTES: &[u8] = include_bytes!("../../../windows-ui/Assets/freefall.ico");
+
+/// Load the embedded AeroVision multi-frame `.ico` at the system small-icon size
+/// so the notification area shows the real brand icon instead of `IDI_APPLICATION`.
+unsafe fn load_tray_icon() -> (HICON, bool) {
+    unsafe {
+        let target_w = GetSystemMetrics(SM_CXSMICON).max(16);
+        let target_h = GetSystemMetrics(SM_CYSMICON).max(16);
+        if let Some(frame) = select_ico_frame(APP_ICO_BYTES, target_w as u32)
+            && let Ok(hicon) = CreateIconFromResourceEx(frame, true, 0x0003_0000, target_w, target_h, LR_DEFAULTCOLOR)
+            && !hicon.is_invalid()
+        {
+            return (hicon, true);
+        }
+        (LoadIconW(None, IDI_APPLICATION).unwrap_or_default(), false)
+    }
+}
+
+fn select_ico_frame(ico: &[u8], target: u32) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let kind = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if reserved != 0 || kind != 1 || count == 0 || ico.len() < 6 + count * 16 {
+        return None;
+    }
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let w = match ico[base] {
+            0 => 256u32,
+            v => v as u32,
+        };
+        let size = u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]]) as usize;
+        let offset = u32::from_le_bytes([ico[base + 12], ico[base + 13], ico[base + 14], ico[base + 15]]) as usize;
+        if size == 0 || offset.checked_add(size).is_none_or(|end| end > ico.len()) {
+            continue;
+        }
+        // Prefer exact match, otherwise smallest frame >= target, otherwise largest available.
+        let rank = if w == target {
+            0
+        } else if w > target {
+            w - target
+        } else {
+            1000 + (target - w)
+        };
+        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+            best = Some((rank, &ico[offset..offset + size]));
+        }
+    }
+    best.map(|(_, slice)| slice)
+}
+
 fn tray_thread(tooltip: String, ready: Sender<Result<isize, String>>) {
     // SAFETY: Win32 message-only tray window + Shell_NotifyIconW on dedicated thread.
     unsafe {
@@ -230,13 +286,14 @@ fn tray_thread(tooltip: String, ready: Sender<Result<isize, String>>) {
             }
         };
 
+        let (hicon, owned_icon) = load_tray_icon();
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_TRAY_CALLBACK,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: hicon,
             ..Default::default()
         };
         let tip_wide: Vec<u16> = tooltip.encode_utf16().take(127).collect();
@@ -252,5 +309,8 @@ fn tray_thread(tooltip: String, ready: Sender<Result<isize, String>>) {
         }
 
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if owned_icon {
+            let _ = DestroyIcon(hicon);
+        }
     }
 }

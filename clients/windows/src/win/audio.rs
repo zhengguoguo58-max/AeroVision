@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::MicInput;
 use windows::Win32::Media::Audio::{
@@ -403,7 +403,7 @@ fn render_thread(
                 .map_err(|e| format!("IAudioClient: {e}"))?;
             let fmt_ptr = client.GetMixFormat().map_err(|e| format!("GetMixFormat: {e}"))?;
             let parsed = inspect_format(fmt_ptr);
-            let hns_duration = 1_000_000i64; // 100 ms buffer
+            let hns_duration = 3_000_000i64; // 300 ms shared-mode buffer to absorb network/UI jitter
             let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns_duration, 0, fmt_ptr, None);
             CoTaskMemFree(Some(fmt_ptr as *const _));
             let (rate, channels, kind) = parsed?;
@@ -429,24 +429,35 @@ fn render_thread(
 
         let mut resampler = Resampler::new(TARGET_SAMPLE_RATE, rate);
         let mut pending: VecDeque<f32> = VecDeque::new(); // mono samples at device rate
+        let prebuffer_samples = ((rate as usize) * 80) / 1000; // 80 ms jitter pre-buffer on speech onset
+        let prebuffer_max_wait = Duration::from_millis(120);
+        let tail_hold = Duration::from_millis(350); // prevent brief underruns from leaking speaker echo to mic
+        let mut primed = false;
+        let mut buffering_since: Option<Instant> = None;
+        let mut drained_at: Option<Instant> = None;
 
         while !stop_flag.load(Ordering::Relaxed) {
             if flush_flag.swap(false, Ordering::SeqCst) {
                 pending.clear();
                 resampler.reset();
+                primed = false;
+                buffering_since = None;
+                drained_at = None;
+                playing.store(false, Ordering::SeqCst);
                 let _ = client.Stop();
                 let _ = client.Reset();
                 let _ = client.Start();
             }
 
             // Pull queued 24 kHz PCM16 chunks and resample to device rate.
-            while pending.len() < (buf_frames as usize * 2) {
+            while pending.len() < (buf_frames as usize * 4) {
                 let next = queue.lock().ok().and_then(|mut g| g.pop_front());
                 match next {
                     Some(pcm) => {
                         let mono24 = decode_pcm16_le(&pcm);
                         let at_dev = resampler.push(&mono24);
                         pending.extend(at_dev);
+                        drained_at = None;
                     }
                     None => break,
                 }
@@ -456,12 +467,30 @@ fn render_thread(
                 let pad = client.GetCurrentPadding().unwrap_or(0);
                 let q_empty = queue.lock().map(|g| g.is_empty()).unwrap_or(true);
                 if pad == 0 && q_empty {
-                    playing.store(false, Ordering::SeqCst);
+                    let since = *drained_at.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= tail_hold {
+                        primed = false;
+                        buffering_since = None;
+                        playing.store(false, Ordering::SeqCst);
+                    }
+                } else {
+                    drained_at = None;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
             playing.store(true, Ordering::SeqCst);
+            drained_at = None;
+
+            if !primed {
+                let started = *buffering_since.get_or_insert_with(Instant::now);
+                if pending.len() < prebuffer_samples && started.elapsed() < prebuffer_max_wait {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                primed = true;
+                buffering_since = None;
+            }
 
             let padding = match client.GetCurrentPadding() {
                 Ok(p) => p,
@@ -470,7 +499,7 @@ fn render_thread(
             let avail = buf_frames.saturating_sub(padding) as usize;
             let to_write = avail.min(pending.len());
             if to_write == 0 {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(3));
                 continue;
             }
 

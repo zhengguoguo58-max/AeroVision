@@ -15,6 +15,7 @@ the screen; its function calls become Freefall line commands.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -31,13 +32,15 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from .. import draw
-from ..commands import POINTER, Command, Rejected, parse_line
+from ..commands import MUTATING, POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
-from .resolve import Found, Resolver
+from .resolve import CELL_ADDRESS, Found, Resolver
 
-LIVE_PROMPT = f"""You are AeroVision, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+MAX_ACT_LINES = 32
+
+LIVE_PROMPT = f"""You are AeroVision, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video. Frames may lag behind actions.
 
 Language rule: ALWAYS speak and respond in natural, clear Mandarin Chinese (简体中文/普通话) unless the user explicitly speaks or asks for another language. Never switch to random languages.
 
@@ -48,8 +51,8 @@ Speed & Reliability rules:
 - For system settings (Bluetooth, Display, Sound, etc.): call shell('Start-Process "ms-settings:..."') directly.
 - For clicking visual UI buttons, icons, menus, or web elements: use act(lines) with click/double @"target" or instant keyboard shortcuts (like press alt+f4 to close the active window, press ctrl+w to close a tab, press ctrl+s to save, open "notepad"). NEVER use shell taskkill to close ordinary windows—always use act(["press alt+f4"]).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies brief and natural, and never read out coordinates.
-Honesty rule: NEVER say you created, opened, closed, clicked, or changed something unless you ACTUALLY called the tool and received ok=true in this turn. If a tool fails, say so briefly.
+Wait for the request to be clear. Run one action batch at a time and wait for its result. Never queue duplicate calls. If busy, the earlier batch is still running. Do not resend it, even with different shortcuts. If you already entered data, inspect it and continue only from the missing step.
+An act acknowledgement means input was sent. A screen change alone does not prove the desired result. Verify the outcome with expect, check, or fresh visible evidence before claiming completion. If uncertain, say so briefly. On failure, inspect done and the current screen. Do not replay completed actions or guess coordinates. Never read out coordinates.
 
 Tools:
 - file(op, path, content, dest, open_after): direct OS file & folder operations (10ms, 100% reliable):
@@ -57,11 +60,15 @@ Tools:
     path supports shortcuts like "Desktop/note.txt", "桌面/测试.txt", "Documents/...", "Downloads/...", or full paths like "D:/foo.txt".
 - shell(command, timeout_s): run a PowerShell (Windows) / shell command directly for fine-grained system, file search, batch, or automation tasks. Destructive commands automatically ask the user for confirmation.
 - clipboard(op, text, paste): op="set" copies UTF-8 text to clipboard (if paste=true, immediately pastes it with Ctrl+V into the focused app); op="get" reads current clipboard text.
-- act(lines): run Freefall GUI command lines in order, one per item:
+- act(lines, expect): run up to {MAX_ACT_LINES} GUI command lines in order. Keep batches short. Use expect for a final yes/no question about the visible result:
     open "notepad"     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter        press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
+  For small controls in a known screen region, use @"顶部工具栏：合并居中" or @"底部任务栏：开始" to inspect that strip. Use an ordinary label when the window is not at the screen edge.
+  To select a spreadsheet range use drag @"A1" @"E1" between cell centres, or use a visible name box with an exact range. Use exact labels. Never confuse a cell with the name box or a column header. Check the selected range before editing or merging. Use only real key names joined with +.
+  For a row of values, focus the first cell once and use Tab between values. For an already focused spreadsheet, prefer its built-in shortcuts for selecting a range or formatting when the exact shortcut is known. Never retype the row merely to format it.
+  In a confirmed focused Windows Excel or WPS grid (no edit mode, dialog or frozen panes), use press ctrl+home to reach A1. If A1 is already selected, skip that step. For a short horizontal selection from the active cell, prefer press shift+right once per additional column. If uncertain, locate the cells visually. After a timeout, inspect first and use a different approach.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
@@ -126,11 +133,16 @@ TOOLS = [
     ),
     ToolSpec(
         "act",
-        'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
+        'Execute one short batch. Use click @"label", drag @"A1" @"E1", type "text", press ctrl+a, wait 300. No pixel coordinates. Wait for the result before continuing.',
         {
             "type": "object",
             "properties": {
-                "lines": {"type": "array", "items": {"type": "string"}, "description": "One command per item."}
+                "lines": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": f"1 to {MAX_ACT_LINES} commands.",
+                },
+                "expect": {"type": "string", "description": "Optional yes/no question to verify on a fresh screen."},
             },
             "required": ["lines"],
         },
@@ -176,7 +188,7 @@ TOOLS = [
 ]
 
 REF = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
-BARE_TARGET = re.compile(r'^((?:click|double|right|move|scroll)\s+)(?:"([^"]+)"|\'([^\']+)\')', re.I)
+POINT_TARGET = re.compile(r"""(?:@?"([^"]+)"|@?'([^']+)'|@(t\d+)\b)(?=\s|$)""")
 RAW_TOLERANCE_PX = 16
 
 
@@ -318,12 +330,16 @@ class LiveAgent:
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
+        self.ref_serial = 0
+        self.last_click = None
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
         self.loops: list[asyncio.Task] = []
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
         self.act_lock = asyncio.Lock()
+        self.active_batch = None
+        self.last_row = None
         self.last_act_t: float | None = None
         self.agent_text = ""
         self.user_text = ""
@@ -383,6 +399,7 @@ class LiveAgent:
         crops of small changes for backends that bill each image separately."""
         ring = self.s.ring
         last_seq, last_sent, prev = 0, -1e9, None
+        last_image_t = -1e9
         while True:
             f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=5)
             if f is None:
@@ -402,6 +419,18 @@ class LiveAgent:
             except Exception:
                 continue
             frac, box = diff_box(prev, img)
+            # A small selection border or a single typed character may
+            # disappear in the 160px thumbnail. Inspect the original once
+            # after input, still subject to the provider's normal frame cap.
+            if (
+                box is None
+                and prev is not None
+                and self.last_act_t is not None
+                and last_image_t <= self.last_act_t < f.t
+            ):
+                box = ImageChops.difference(prev, img).getbbox()
+                if box:
+                    frac = (box[2] - box[0]) * (box[3] - box[1]) / (img.width * img.height)
             if box is None:
                 self.metrics.frames_skipped += 1
                 continue
@@ -412,6 +441,7 @@ class LiveAgent:
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
+                last_image_t = f.t
                 prev = img
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
@@ -494,6 +524,12 @@ class LiveAgent:
     async def _tool(self, ev: LiveEvent) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
+        # Use only the last activity event present when the tool was requested.
+        # A later user interruption belongs to a different turn.
+        activity = self.metrics.speech_events[-1] if self.metrics.speech_events else None
+        entry = {"t": round(t0, 3), "tool": ev.name}
+        if activity and not activity[1]:
+            entry["since_last_speech_end_ms"] = round((t0 - activity[0]) * 1000)
         handler = {
             "file": self.tool_file,
             "shell": self.tool_shell,
@@ -508,6 +544,8 @@ class LiveAgent:
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
+            entry.update(ms=round((self.s.clock.now() - t0) * 1000), args={}, result={"ok": False, "cancelled": True})
+            self._record_tool(entry)
             if ev.call_id in self._cancelled_calls:
                 self._cancelled_calls.discard(ev.call_id)
                 raise
@@ -523,24 +561,26 @@ class LiveAgent:
         self.metrics.tool_calls.append(
             {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))}
         )
-        self.trace.append(
-            {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
-        )
+        entry.update(ms=round((done - t0) * 1000), args=ev.args, result=result)
+        self._record_tool(entry)
+        await self._reply(ev, result)
+
+    def _record_tool(self, entry: dict) -> None:
+        self.trace.append(entry)
         try:
             log_dir = Path("runs")
             try:
                 log_dir.mkdir(exist_ok=True)
                 log_path = log_dir / "live-latest.jsonl"
                 with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(json.dumps(self.trace[-1], ensure_ascii=False) + "\n")
+                    lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
             except OSError:
                 fallback_dir = Path.home() / ".local" / "state" / "aerovision"
                 fallback_dir.mkdir(parents=True, exist_ok=True)
                 with (fallback_dir / "live-latest.jsonl").open("a", encoding="utf-8") as lf:
-                    lf.write(json.dumps(self.trace[-1], ensure_ascii=False) + "\n")
+                    lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except Exception:
             pass
-        await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
         try:
@@ -549,7 +589,10 @@ class LiveAgent:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
 
     def _ref(self, found: Found) -> str:
-        key = f"t{len(self.refs) + 1}"
+        self.ref_serial += 1
+        key = f"t{self.ref_serial}"
+        if len(self.refs) >= 16:
+            del self.refs[next(iter(self.refs))]
         self.refs[key] = found
         return key
 
@@ -566,74 +609,307 @@ class LiveAgent:
         )
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
-    async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN (or bare quoted "target" after a pointer verb) with coordinates."""
-        m = REF.search(line)
-        if not m:
-            bm = BARE_TARGET.match(line)
-            if bm:
-                desc = bm.group(2) or bm.group(3)
-                f = await self.resolver.find(desc)
-                if f is None:
-                    return None, f"could not find {desc!r} on screen"
-                self._ref(f)
-                return bm.group(1) + f"{f.x} {f.y}" + line[bm.end() :], None
-        if m:
-            desc = m.group(1) or m.group(2)
-            if desc:
-                f = await self.resolver.find(desc)
-                if f is None:
-                    return None, f"could not find {desc!r} on screen"
-                self._ref(f)
-            else:
-                f = self.refs.get(m.group(3))
-                if f is None:
-                    return None, f"unknown ref {m.group(3)}"
-            return line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :], None
+    def _prepare_line(self, line: str) -> tuple[Command, list[str]]:
+        """Check syntax before running any part of a batch. Leave text payloads untouched."""
+        if not isinstance(line, str) or not line.strip() or "\n" in line or "\r" in line:
+            raise ValueError("expected one non-empty command per item")
+        parts = line.strip().split(maxsplit=1)
+        word = parts[0].lower()
+        word = {"drag_and_drop": "drag", "right": "right_click"}.get(word, word)
+        verb = VERB_ALIASES.get(word, word)
+        tail = parts[1] if len(parts) > 1 else ""
+        if verb == "wait":
+            duration = re.fullmatch(r"(\d+)(?:\s*ms)?", tail, re.I)
+            if not duration:
+                raise ValueError("wait needs a duration in milliseconds")
+            tail = duration[1]
+        targets = []
+        if verb in POINTER:
+            count = 2 if verb == "drag" else 1
+            for _ in range(count):
+                match = POINT_TARGET.match(tail)
+                if not match:
+                    break
+                key = match.group(3)
+                if key and key not in self.refs:
+                    raise ValueError(f"unknown ref {key}")
+                targets.append(match[0])
+                tail = tail[match.end() :].lstrip()
+            if targets:
+                if len(targets) != count:
+                    raise ValueError('drag needs two targets, e.g. drag @"A1" @"E1"')
+                tail = "0 0 " * count + tail
+            required = 4 if verb in ("drag", "scroll", "inspect") else 2
+            if verb != "click" and len(re.findall(r"[^\s,]+", tail)) != required:
+                raise ValueError(f"invalid arguments for {word}")
+        prepared = f"{word} {tail}".strip()
         frame = self.s.ring.newest()
-        p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
-        if isinstance(p, Rejected):
-            return None, f"bad line {line!r}: {p.reason}"
-        if p is None:
-            return None, f"not a command: {line!r}"
-        if p.verb in POINTER:
-            x, y = p.args.get("x", p.args.get("x1")), p.args.get("y", p.args.get("y1"))
-            near = any(
-                abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
-            )
-            if not near:
-                return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
-        return line, None
+        p = parse_line(prepared, width=frame.width if frame else None, height=frame.height if frame else None)
+        if not isinstance(p, Command):
+            raise ValueError(p.reason if isinstance(p, Rejected) else f"unknown command {word!r}")
+        if p.verb in POINTER and not targets:
+            self._check_raw(p, frame)
+        return p, targets
 
-    async def tool_act(self, lines: list[str] | str = ()) -> dict:
+    def _check_raw(self, p: Command, frame: Frame | None) -> None:
+        from ..server.dispatch import target_changed
+
+        args = p.args
+        points = [(args["x1"], args["y1"]), (args["x2"], args["y2"])] if p.verb == "drag" else [(args["x"], args["y"])]
+        for x, y in points:
+            if not any(
+                abs(f.x - x) <= RAW_TOLERANCE_PX
+                and abs(f.y - y) <= RAW_TOLERANCE_PX
+                and not target_changed(f.source, frame, f.x, f.y)
+                for f in self.refs.values()
+            ):
+                raise ValueError('use @"description" or a fresh find ref, not raw coordinates')
+
+    async def _locate(self, token: str) -> Found:
+        match = POINT_TARGET.fullmatch(token)
+        key = match.group(3)
+        desc = match.group(1) or match.group(2)
+        if key:
+            saved = self.refs.get(key)
+            if saved is None:
+                raise ValueError(f"unknown ref {key}")
+            current = self.s.ring.newest()
+            if saved.via.startswith("grounder:") and saved.source and current and saved.source.jpeg == current.jpeg:
+                from ..server.dispatch import target_changed
+
+                if not target_changed(saved.source, current, saved.x, saved.y):
+                    return saved
+            desc = saved.target
+        if not desc or not desc.strip():
+            raise ValueError("empty target")
+        # A Windows client already refreshes the screen after each action.
+        # Avoid polling the same full desktop tree before every visual lookup.
+        fast = self.s.platform == "windows" and self.resolver.grounder and not self.s.target_app
+        found = await self.resolver.find(desc, wait_s=0 if fast else 0.45, interactive=bool(fast))
+        if found is None:
+            raise ValueError(f"could not find {desc!r} on screen")
+        if key:
+            self.refs[key] = found
+        return found
+
+    async def _resolve_pointer(self, p: Command, targets: list[str], step: int, lookups: list) -> tuple[Command, Frame]:
+        from ..server.dispatch import target_changed
+
+        if not targets:
+            frame = self.s.ring.newest()
+            self._check_raw(p, frame)
+            return p, frame
+        # A target may move while the model is thinking or the other end of
+        # a drag is being resolved. Retry only the lookup, never the input.
+        for attempt in (1, 2):
+            started = time.perf_counter()
+            record = {"step": step, "attempt": attempt, "via": "failed"}
+            lookups.append(record)
+            try:
+                found = None
+                if p.verb == "drag" and self.s.platform == "windows" and not any(t.startswith("@t") for t in targets):
+                    names = [t.lstrip("@")[1:-1] for t in targets]
+                    found = await self.resolver.cell_pair(*names)
+                if found is None:
+                    found = [await self._locate(token) for token in targets]
+                record["via"] = "+".join(dict.fromkeys(f.via for f in found))
+                record["frame"] = found[0].source.seq if found[0].source else None
+            finally:
+                record["ms"] = round((time.perf_counter() - started) * 1000)
+            frame = self.s.ring.newest()
+            if any(target_changed(f.source, frame, f.x, f.y) for f in found):
+                record["stale"] = True
+                continue
+            coords = " ".join(f"{f.x} {f.y}" for f in found)
+            word, rest = p.raw.split(maxsplit=1)
+            suffix = " ".join(rest.split()[2 * len(targets) :])
+            cmd = parse_line(f"{word} {coords} {suffix}".strip(), width=frame.width, height=frame.height)
+            if not isinstance(cmd, Command):
+                raise ValueError("resolved target outside the screen")
+            for token, f in zip(targets, found):
+                if not token.startswith("@t"):
+                    self._ref(f)
+            return cmd, frame
+        raise ValueError("target changed during lookup; inspect the current screen")
+
+    async def _observe(self, after: float) -> Frame | None:
+        """Wait for a post-action frame, never mistake a timeout for success."""
+        fresh = await self.s.ring.wait_for(lambda f: f.t > after + 0.08, timeout=1.25)
+        return self.s.ring.newest() if fresh else None
+
+    def _click_streak(self, cmd: Command, frame: Frame) -> int:
+        from ..server.dispatch import target_changed
+
+        last = self.last_click
+        if not last:
+            return 1
+        x, y, source, count, at = last
+        if self.s.clock.now() - at > 8 or abs(cmd.args["x"] - x) > 8 or abs(cmd.args["y"] - y) > 8:
+            return 1
+        if target_changed(source, frame, x, y):
+            return 1
+        if source.jpeg != frame.jpeg:
+            with Image.open(BytesIO(source.jpeg)) as old, Image.open(BytesIO(frame.jpeg)) as new:
+                if diff_box(old, new)[1] is not None:
+                    return 1
+        if count >= 2:
+            raise ValueError("same point clicked twice without visible progress; inspect the screen before retrying")
+        return count + 1
+
+    async def _phase(self, phase: str) -> None:
+        if self.s.platform == "windows":
+            await self.s.emit(
+                "live.activity", who="agent", active=phase in {"locating", "executing", "checking"}, phase=phase
+            )
+
+    def _row_key(self, prepared, lines) -> bytes | None:
+        """Guard only full, addressed rows, never normal repeated keystrokes."""
+        first, targets = prepared[0]
+        if first.verb != "click" or not targets or not CELL_ADDRESS.fullmatch(targets[0].lstrip("@")[1:-1].lower()):
+            return None
+        if len(prepared) < 4 or len(prepared) % 2:
+            return None
+        for index, (cmd, _) in enumerate(prepared[1:]):
+            if (index % 2 == 0 and cmd.verb != "type") or (index % 2 and cmd.raw.lower() != "press tab"):
+                return None
+        return hashlib.sha256("\n".join(lines).encode()).digest()
+
+    def _recent_row(self, key: bytes, frame: Frame | None) -> bool:
+        if not self.last_row or not frame:
+            return False
+        previous, when, after, x, y = self.last_row
+        if previous != key or self.s.clock.now() - when > 20:
+            return False
+        from ..server.dispatch import target_changed
+
+        if target_changed(after, frame, x, y):
+            return False
+        if frame.jpeg == after.jpeg:
+            return True
+        # Permit small cursor/caret changes, but don't suppress a new sheet.
+        try:
+            with Image.open(BytesIO(after.jpeg)) as old, Image.open(BytesIO(frame.jpeg)) as current:
+                return diff_box(old, current)[0] < 0.01
+        except (OSError, ValueError):
+            return False
+
+    async def tool_act(self, lines: list[str] | str = (), expect: str = "") -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
-        if not lines:
-            return {"ok": False, "error": "no lines"}
+        if not lines or not isinstance(lines, (list, tuple)) or len(lines) > MAX_ACT_LINES:
+            return {"ok": False, "done": [], "error": f"send 1 to {MAX_ACT_LINES} lines per batch"}
+        if not isinstance(expect, str):
+            return {"ok": False, "done": [], "error": "expect must be a question"}
         done: list[str] = []
+        lookups = []
+        if self.act_lock.locked():
+            reply = {"ok": False, "done": [], "error": "busy: previous operation still running; do not retry"}
+            if self.active_batch:
+                reply["active"] = self.active_batch.copy()
+            return reply
         async with self.act_lock:
-            for line in lines[:12]:
-                resolved, err = await self._resolve_line(line.strip())
-                if err:
-                    return {"ok": False, "done": done, "error": err}
-                out = await self.s.live_act([resolved])
-                status = out[-1] if out else "no result"
-                done.append(status)
-                self.last_act_t = self.s.clock.now()
-                if act_failed(status):
-                    return {"ok": False, "done": done, "error": status}
-        return {"ok": True, "done": done}
+            result = {"ok": False, "done": done, "lookups": lookups}
+            self.active_batch = {"total": len(lines), "completed": 0}
+            dispatch_s = 0.0
+            batch_start = time.perf_counter()
+            prepared = []
+            phase = None
+            cancelled = False
+            i = 0
+            try:
+                for line in lines:
+                    i += 1
+                    prepared.append(self._prepare_line(line))
+                watch = self.s.platform == "windows" and not self.s.local and self.s.mode != "dry-run"
+                before = self.s.ring.newest()
+                row_key = self._row_key(prepared, lines) if watch else None
+                if row_key and self._recent_row(row_key, before):
+                    result.update(duplicate=True, error="same row already sent on this screen; inspect before retrying")
+                    return result
+                wait_for_ui = False
+                for i, (cmd, targets) in enumerate(prepared, 1):
+                    self.active_batch.update(step=i, action=cmd.verb)
+                    source = None
+                    if (
+                        watch
+                        and self.last_act_t is not None
+                        and (cmd.verb in POINTER or wait_for_ui and cmd.verb != "wait")
+                    ):
+                        if not await self._observe(self.last_act_t):
+                            raise ValueError("no fresh frame after the last action")
+                    if cmd.verb in POINTER:
+                        phase = "locating"
+                        await self._phase(phase)
+                        cmd, source = await self._resolve_pointer(cmd, targets, i, lookups)
+                        if row_key and i == 1:
+                            row_origin = (cmd.args["x"], cmd.args["y"])
+                        if watch and self.s.clock.now() - source.t > 2.0:
+                            raise ValueError("screen capture stalled; cannot confirm target")
+                    if phase != "executing":
+                        phase = "executing"
+                        await self._phase(phase)
+                    click = cmd.verb in ("click", "double")
+                    streak = self._click_streak(cmd, source) if click else 0
+                    sent = time.perf_counter()
+                    try:
+                        if source is not None:
+                            out = await self.s.live_act([cmd.raw], source_frame=source)
+                        else:
+                            out = await self.s.live_act([cmd.raw])
+                    finally:
+                        dispatch_s += time.perf_counter() - sent
+                    status = out[-1] if out else "no result"
+                    done.append(status)
+                    if act_failed(status):
+                        raise ValueError(status)
+                    self.active_batch["completed"] = i
+                    if cmd.verb in MUTATING:
+                        self.last_row = None
+                        self.last_act_t = self.s.clock.now()
+                        wait_for_ui = click or cmd.verb in ("open", "drag")
+                        if click:
+                            self.last_click = (cmd.args["x"], cmd.args["y"], source, streak, self.last_act_t)
+                        else:
+                            self.last_click = None
+                if expect.strip():
+                    await self._phase("checking")
+                    check = await self._check_screen(expect)
+                    result["check"] = check
+                    if check.get("answer") != "yes":
+                        result["error"] = "input sent, outcome unconfirmed; inspect before retrying"
+                        return result
+                elif watch and before and self.last_act_t is not None:
+                    after = await self._observe(self.last_act_t)
+                    result["screen"] = "unavailable"
+                    if after:
+                        result["screen"] = "changed" if after.jpeg != before.jpeg else "unchanged"
+                        if row_key:
+                            self.last_row = (row_key, self.last_act_t, after, *row_origin)
+                result["ok"] = True
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            except (ValueError, TimeoutError, OSError) as exc:
+                result.update(error=str(exc)[:250] or type(exc).__name__, step=i)
+            finally:
+                self.active_batch = None
+                result["dispatch_ms"] = round(dispatch_s * 1000)
+                elapsed = round((time.perf_counter() - batch_start) * 1000)
+                result["other_ms"] = max(0, elapsed - result["dispatch_ms"] - sum(x["ms"] for x in lookups))
+                if phase:
+                    await self._phase("cancelled" if cancelled else "finished" if result["ok"] else "failed")
+            return result
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
         draw limits, the client's checks. @"target" becomes its centre."""
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
-        if not lines:
-            return {"ok": False, "error": "no lines"}
+        if not lines or len(lines) > 12:
+            return {"ok": False, "done": [], "error": "send 1 to 12 drawing lines per batch"}
         frame = self.s.ring.newest()
         ready: list[str] = []
-        for line in lines[:12]:
+        for line in lines:
             line = line.strip()
             while m := REF.search(line):
                 desc = m.group(1) or m.group(2)
@@ -653,19 +929,36 @@ class LiveAgent:
         return {"ok": not any("denied" in o or "error" in o or "not drawn" in o for o in out), "done": out}
 
     async def tool_check(self, question: str = "") -> dict:
+        async with self.act_lock:
+            return await self._check_screen(question)
+
+    async def _check_screen(self, question: str) -> dict:
         if self.last_act_t is not None:
-            # look at a frame taken after the last action
-            await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
+            if not await self._observe(self.last_act_t):
+                return {"ok": False, "answer": "unknown", "error": "no fresh screen after input"}
         frame = self.s.ring.newest()
         if frame is None:
-            return {"ok": False, "error": "no screen frame"}
+            return {"ok": False, "answer": "unknown", "error": "no screen frame"}
+        verifier = self.decider
+        if verifier.name == "local":
+            # The local heuristic does not examine images. Only reuse the
+            # already configured vision provider for explicit visual checks.
+            from ..decide.structured import StructuredDecider
+
+            provider = getattr(self.resolver.grounder, "provider", None)
+            if not getattr(provider, "supports_images", False):
+                return {"ok": False, "answer": "unknown", "error": "no visual verifier configured"}
+            verifier = StructuredDecider(provider)
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
-        answers = await asyncio.wait_for(self.decider.decide([q], images=[frame]), 8)
+        try:
+            answers = await asyncio.wait_for(verifier.decide([q], images=[frame]), 8)
+        except Exception as exc:
+            return {"ok": False, "answer": "unknown", "error": f"verification failed: {type(exc).__name__}"}
         self.metrics.decisions += 1
         p = answers[0].probability if answers else None
-        if p is None:
-            return {"ok": False, "error": "no answer"}
-        return {"ok": True, "answer": "yes" if p >= 0.5 else "no", "probability": round(p, 2)}
+        if p is None or not (0 <= p <= 0.3 or 0.7 <= p <= 1):
+            return {"ok": False, "answer": "unknown", "error": "insufficient visual evidence"}
+        return {"ok": True, "answer": "yes" if p >= 0.7 else "no", "probability": round(p, 2), "frame": frame.seq}
 
     async def tool_say(self, text: str = "") -> dict:
         await self.s.emit("say", text=text[:300])

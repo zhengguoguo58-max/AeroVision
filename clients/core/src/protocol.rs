@@ -402,6 +402,16 @@ pub struct LiveStateEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct LiveActivityEvent {
+    pub who: String,
+    pub active: bool,
+    #[serde(default)]
+    pub interrupted: bool,
+    #[serde(default)]
+    pub phase: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct LiveTranscriptEvent {
     #[serde(default)]
     pub role: String,
@@ -434,6 +444,7 @@ pub enum BrainEvent {
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
     LiveState(LiveStateEvent),
+    LiveActivity(LiveActivityEvent),
     LiveTranscript(LiveTranscriptEvent),
     InkDraw(InkDrawEvent),
     Other(String),
@@ -455,6 +466,7 @@ impl BrainEvent {
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
             ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),

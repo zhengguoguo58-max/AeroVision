@@ -6,7 +6,7 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::plan::{Held, PlannedEvent};
@@ -320,18 +320,21 @@ impl WinInput {
                 let dist = (dx * dx + dy * dy).sqrt();
                 if dist >= 16.0 {
                     // Quadratic Bezier arc perpendicular to flight vector (matches macOS Flight.swift).
-                    let arc = (dist * 0.14).clamp(14.0, 68.0);
+                    let arc = (dist * 0.10).min(54.0);
                     let side = if dx >= 0.0 { -1.0 } else { 1.0 };
                     let cx = (sx + tx) * 0.5 + (-dy / dist) * arc * side;
                     let cy = (sy + ty) * 0.5 + (dx / dist) * arc * side;
-                    let steps = (18.0 + (dist / 1200.0).min(1.0) * 10.0).round() as usize;
-                    for i in 1..steps {
-                        let u = i as f64 / steps as f64;
-                        let ease = if u < 0.5 {
-                            4.0 * u * u * u
-                        } else {
-                            1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
-                        };
+                    // Use elapsed time so scheduler delays drop intermediate
+                    // samples instead of extending every remaining step.
+                    let flight = flight_duration(dist);
+                    let start = Instant::now();
+                    loop {
+                        let elapsed = start.elapsed();
+                        if elapsed >= flight {
+                            break;
+                        }
+                        let u = elapsed.as_secs_f64() / flight.as_secs_f64();
+                        let ease = u * u * (3.0 - 2.0 * u);
                         let omt = 1.0 - ease;
                         let gx = omt * omt * sx + 2.0 * omt * ease * cx + ease * ease * tx;
                         let gy = omt * omt * sy + 2.0 * omt * ease * cy + ease * ease * ty;
@@ -344,7 +347,7 @@ impl WinInput {
                             &mut send,
                             &mut |_| {},
                         );
-                        std::thread::sleep(Duration::from_millis(8));
+                        std::thread::sleep(flight.saturating_sub(start.elapsed()).min(Duration::from_millis(8)));
                     }
                 }
             }
@@ -370,6 +373,18 @@ impl WinInput {
         )?;
         Ok("hid-events")
     }
+}
+
+fn flight_duration(distance: f64) -> Duration {
+    Duration::from_millis((38.0 + 3.5 * distance.sqrt()).min(160.0).round() as u64)
+}
+
+#[cfg(test)]
+#[test]
+fn flight_scales_with_distance_and_caps_long_moves() {
+    assert!(flight_duration(40.0) < Duration::from_millis(70));
+    assert!(flight_duration(40.0) < flight_duration(500.0));
+    assert_eq!(flight_duration(5000.0), Duration::from_millis(160));
 }
 
 fn first_pointer_xy(events: &[PlannedEvent]) -> Option<(f64, f64)> {

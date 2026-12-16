@@ -211,7 +211,12 @@ fn typed(text: String) -> Result<String, String> {
 /// `cmd+shift+t`, `ctrl + t`, `cmd++` (cmd and "+").
 fn combo(rest: &str) -> Result<Vec<String>, String> {
     if !rest.contains('+') {
-        return Ok(vec![tokens(rest).next().ok_or("missing key")?.to_ascii_lowercase()]);
+        let mut parts = tokens(rest);
+        let key = parts.next().ok_or("missing key")?;
+        if parts.next().is_some() {
+            return Err("use + between keys".into());
+        }
+        return Ok(vec![key.to_ascii_lowercase()]);
     }
     let text = rest.split_whitespace().collect::<String>().to_ascii_lowercase();
     let mut keys: Vec<String> = text.split('+').map(String::from).collect();
@@ -490,6 +495,7 @@ mod tests {
             r#"type """#,
             "press",
             "press a++b",
+            "press left windonw",
             "press +",
             "focus 3",
             "press #0",

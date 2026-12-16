@@ -16,7 +16,7 @@ use crate::backend::{Backends, MicInput, PttEvent, VoiceOut};
 use crate::fakes;
 use crate::plan::Mapping;
 use crate::privacy::{CaptureScope, TargetBinding};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, InkDrawEvent, Mode};
+use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, InkDrawEvent, LiveActivityEvent, Mode};
 use crate::session::{Client, ClientConfig, UserMonitor};
 use crate::transport::WsTransport;
 
@@ -262,10 +262,12 @@ pub fn run_with_voice(
     }
     let deadline = Instant::now() + Duration::from_secs(a.seconds);
     let mut last_frame = Instant::now();
+    let mut last_action = None;
+    let mut live_pill = LivePill::default();
     let stay_open = a.voice || a.live || a.desktop;
     let mut ended = a.text.is_none() && !stay_open;
     let mut ptt_active = false;
-    let mut barge_in_frames: u8 = 0;
+    let mut barge_in = BargeIn::default();
     let mut transcribing_since: Option<Instant> = None;
     let mut active_task_id: Option<String> = None;
     let mut said_in_active_task = false;
@@ -275,6 +277,8 @@ pub fn run_with_voice(
             break;
         }
         if (vhooks.poll_stop)() {
+            live_pill = LivePill::default();
+            barge_in.pending.clear();
             let _ = c.interrupt_active();
             if let Some(cb) = vhooks.on_status.as_mut() {
                 cb("idle", if a.live { "已暂停，随时继续说话" } else { "已停止" });
@@ -338,26 +342,22 @@ pub fn run_with_voice(
         if (ptt_active || a.live)
             && let Some(mic) = vhooks.mic.as_mut()
         {
-            let speaking = a.live && c.is_speaking();
+            let mut speaking = a.live && c.is_speaking();
             if !speaking {
-                barge_in_frames = 0;
+                barge_in.pending.clear();
             }
             for chunk in mic.drain() {
                 if speaking {
-                    // Require 3 consecutive voiced frames (~60ms) above threshold to barge in:
-                    // blocks speaker echo & transient pops while staying responsive to normal speech.
-                    if pcm16_rms(&chunk) >= 1800.0 {
-                        barge_in_frames = barge_in_frames.saturating_add(1);
-                    } else {
-                        barge_in_frames = 0;
+                    if let Some(onset) = barge_in.push(chunk) {
+                        c.stop_speaking();
+                        speaking = false;
+                        for voice in onset {
+                            c.send_audio(&voice)?;
+                        }
                     }
-                    if barge_in_frames < 3 {
-                        continue;
-                    }
-                    barge_in_frames = 0;
-                    c.stop_speaking();
+                } else {
+                    c.send_audio(&chunk)?;
                 }
-                c.send_audio(&chunk)?;
             }
         }
         let poll_ms = if ptt_active || a.live || transcribing_since.is_some() || active_task_id.is_some() {
@@ -365,7 +365,21 @@ pub fn run_with_voice(
         } else {
             50
         };
-        match c.pump(Duration::from_millis(poll_ms))? {
+        let event = c.pump(Duration::from_millis(poll_ms))?;
+        if a.live
+            && let Some(cb) = vhooks.on_status.as_mut()
+        {
+            if let Some(BrainEvent::LiveActivity(activity)) = &event {
+                let (tone, detail) = live_pill.activity(activity);
+                cb(tone, detail);
+            } else if matches!(event, Some(BrainEvent::LiveState(_))) {
+                live_pill = LivePill::default();
+            } else if let Some((tone, detail)) = live_pill.audio(c.is_speaking()) {
+                cb(tone, detail);
+            }
+        }
+        match event {
+            Some(BrainEvent::Commands(_)) if a.live => last_action = Some(Instant::now()),
             Some(BrainEvent::TaskUpdated(t)) => {
                 transcribing_since = None;
                 let tid = t.task_id.to_string();
@@ -435,13 +449,17 @@ pub fn run_with_voice(
                 let t = lt.text.trim();
                 if !t.is_empty() && lt.is_final {
                     if lt.role == "user" {
-                        if let Some(cb) = vhooks.on_status.as_mut() {
+                        if !live_pill.busy()
+                            && let Some(cb) = vhooks.on_status.as_mut()
+                        {
                             cb("working", t);
                         }
                         eprintln!("[transcript] {t}");
                     } else {
-                        if let Some(cb) = vhooks.on_status.as_mut() {
-                            cb("speaking", t);
+                        if !live_pill.busy()
+                            && let Some(cb) = vhooks.on_status.as_mut()
+                        {
+                            cb(if c.is_speaking() { "speaking" } else { "idle" }, "");
                         }
                         eprintln!("[say] {t}");
                     }
@@ -464,7 +482,16 @@ pub fn run_with_voice(
         if c.stopped() {
             break; // Esc twice while a batch ran
         }
-        if last_frame.elapsed() >= Duration::from_secs(1) {
+        // Refresh the local ring while a menu or screen is changing. The
+        // provider's video rate remains independently capped by LiveAgent.
+        // Avoid high-frequency screen grabs while audio is actively speaking so
+        // capture latency cannot starve the audio render queue.
+        let active = last_action.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        let interval = if active && !(a.live && c.is_speaking()) { 250 } else { 1000 };
+        if last_frame.elapsed() >= Duration::from_millis(interval) {
+            if a.live && c.is_speaking() {
+                let _ = c.pump(Duration::from_millis(1))?;
+            }
             c.capture_once()?;
             last_frame = Instant::now();
         }
@@ -509,12 +536,121 @@ pub fn run_with_voice(
     Ok(out)
 }
 
+/// Require four consecutive clearly voiced chunks (~160 ms) above speaker-echo
+/// levels, while retaining the start of the word.
+#[derive(Default)]
+struct BargeIn {
+    pending: Vec<Vec<u8>>,
+}
+
+impl BargeIn {
+    fn push(&mut self, chunk: Vec<u8>) -> Option<Vec<Vec<u8>>> {
+        if pcm16_rms(&chunk) < 2800.0 {
+            self.pending.clear();
+            return None;
+        }
+        self.pending.push(chunk);
+        (self.pending.len() == 4).then(|| std::mem::take(&mut self.pending))
+    }
+}
+
+type PillStatus = (&'static str, &'static str);
+
+#[derive(Default)]
+struct LivePill {
+    user: bool,
+    speaking: bool,
+    task: Option<PillStatus>,
+}
+
+impl LivePill {
+    fn busy(&self) -> bool {
+        self.user || self.task.is_some() || self.speaking
+    }
+
+    fn status(&self) -> PillStatus {
+        if self.user {
+            ("listening", "")
+        } else if let Some(status) = self.task {
+            status
+        } else if self.speaking {
+            ("speaking", "")
+        } else {
+            ("idle", "")
+        }
+    }
+
+    fn activity(&mut self, ev: &LiveActivityEvent) -> PillStatus {
+        if ev.who == "user" {
+            self.user = ev.active;
+            if !self.busy() {
+                return ("working", "正在理解");
+            }
+        } else if ev.interrupted {
+            self.speaking = false;
+        } else if let Some(phase) = ev.phase.as_deref() {
+            self.task = match phase {
+                "locating" => Some(("working", "正在定位")),
+                "executing" => Some(("working", "正在操作")),
+                "checking" => Some(("working", "正在核对")),
+                _ => None,
+            };
+            if phase == "failed" && !self.busy() {
+                return ("error", "未能完成");
+            }
+        }
+        self.status()
+    }
+
+    fn audio(&mut self, playing: bool) -> Option<PillStatus> {
+        if self.speaking == playing {
+            return None;
+        }
+        self.speaking = playing;
+        Some(self.status())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn barge_in_rejects_pops_and_retains_the_entire_voiced_onset() {
+        let frame = |sample: i16| sample.to_le_bytes().repeat(320);
+        let mut gate = BargeIn::default();
+        assert!(gate.push(frame(4000)).is_none());
+        assert!(gate.push(frame(2000)).is_none()); // below echo threshold resets gate
+        assert!(gate.push(frame(3000)).is_none());
+        assert!(gate.push(frame(-3200)).is_none());
+        assert!(gate.push(frame(3500)).is_none());
+        let onset = gate.push(frame(4000)).unwrap();
+        assert_eq!(onset, vec![frame(3000), frame(-3200), frame(3500), frame(4000)]);
+        assert!(gate.pending.is_empty());
+    }
+
+    #[test]
+    fn user_activity_takes_priority_over_tool_and_playback() {
+        let mut pill = LivePill::default();
+        let mut update = |data: &str| {
+            let text = format!(r#"{{"type":"live.activity","id":"x","ts":0,"data":{data}}}"#);
+            let BrainEvent::LiveActivity(ev) = BrainEvent::parse(&text).unwrap() else {
+                panic!()
+            };
+            pill.activity(&ev)
+        };
+        assert_eq!(update(r#"{"who":"agent","active":true,"phase":"locating"}"#).1, "正在定位");
+        assert_eq!(update(r#"{"who":"user","active":true}"#).0, "listening");
+        assert_eq!(update(r#"{"who":"agent","active":true,"phase":"executing"}"#).0, "listening");
+        assert_eq!(update(r#"{"who":"user","active":false}"#).1, "正在操作");
+        assert_eq!(update(r#"{"who":"agent","active":false,"phase":"cancelled"}"#).0, "idle");
+        assert_eq!(pill.audio(true), Some(("speaking", "")));
+        assert_eq!(pill.audio(true), None);
+        assert_eq!(pill.audio(false), Some(("idle", "")));
     }
 
     #[test]

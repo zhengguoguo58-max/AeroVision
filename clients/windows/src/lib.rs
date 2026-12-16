@@ -223,10 +223,10 @@ fn real(a: &Args) -> Result<Vec<String>, String> {
         let ov = ov.clone();
         Box::new(move |kind: &str, detail: &str| {
             let (tone, title, fx_tone) = match kind {
-                "listening" => (win::overlay::PillTone::Listening, "Listening", 1u8),
+                "listening" => (win::overlay::PillTone::Listening, "正在听", 1u8),
                 "working" => (win::overlay::PillTone::Working, "AeroVision", 2u8),
-                "speaking" => (win::overlay::PillTone::Speaking, "Speaking", 3u8),
-                "error" => (win::overlay::PillTone::Error, "Notice", 4u8),
+                "speaking" => (win::overlay::PillTone::Speaking, "正在回答", 3u8),
+                "error" => (win::overlay::PillTone::Error, "提示", 4u8),
                 _ => (win::overlay::PillTone::Idle, "AeroVision", 0u8),
             };
             win::fx::notify_tone(fx_tone);

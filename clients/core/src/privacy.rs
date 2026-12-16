@@ -203,7 +203,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             return; // the whole subtree
         }
         let (cx, cy) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
-        let inside = cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
+        let inside = n.rect[2] > 0 && n.rect[3] > 0 && cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
         let group = if CONTROLS.contains(&n.role.as_str()) {
             Some(if n.enabled { 0 } else { 1 })
         } else if CONTENT.contains(&n.role.as_str()) {
@@ -254,7 +254,7 @@ pub fn screen_element_table(roots: &[AxNode], frame: [u32; 2]) -> (Vec<AxElement
             return; // never expose password fields or their subtrees
         }
         let (cx, cy) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
-        let inside = cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
+        let inside = n.rect[2] > 0 && n.rect[3] > 0 && cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
         let group = if CONTROLS.contains(&n.role.as_str()) {
             Some(if n.enabled { 0 } else { 1 })
         } else if CONTENT.contains(&n.role.as_str()) {
@@ -434,6 +434,17 @@ mod tests {
         let many: Vec<AxNode> = (0..200).map(|i| node("button", "b", APP, [i, 0, 1, 1])).collect();
         let (table, truncated) = element_table(&many, APP, [400, 300]);
         assert_eq!((table.len(), truncated), (MAX_ELEMENTS, true));
+    }
+
+    #[test]
+    fn hidden_controls_do_not_crowd_visible_items_out_of_the_table() {
+        let mut nodes = vec![node("button", "hidden", APP, [0, 0, 0, 0]); MAX_ELEMENTS];
+        nodes.push(node("cell", "A1", APP, [10, 20, 50, 24]));
+        for (table, truncated) in [screen_element_table(&nodes, [400, 300]), element_table(&nodes, APP, [400, 300])] {
+            assert_eq!(table.len(), 1);
+            assert_eq!(table[0].title.as_deref(), Some("A1"));
+            assert!(!truncated);
+        }
     }
 
     #[test]

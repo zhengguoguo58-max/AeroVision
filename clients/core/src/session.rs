@@ -51,6 +51,7 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
+const INTERRUPTED: &str = "bad_command: interrupted by the user";
 
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
@@ -348,24 +349,31 @@ impl<T: Transport> Client<T> {
         )
     }
 
-    /// Receive and handle at most one message.
+    /// Receive and handle at most one text event, draining any queued VoiceOut
+    /// binary audio frames immediately so playback never starves behind UI work.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
-        let text = match self.t.recv(timeout)? {
-            None => return Ok(None),
-            Some(Incoming::Binary(bytes)) => {
-                if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&bytes)
-                    && let Some(v) = self.voice.as_mut()
-                {
-                    v.play_pcm(pcm);
+        let mut wait = timeout;
+        for _ in 0..32 {
+            let text = match self.t.recv(wait)? {
+                None => return Ok(None),
+                Some(Incoming::Binary(bytes)) => {
+                    if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&bytes)
+                        && let Some(v) = self.voice.as_mut()
+                    {
+                        v.play_pcm(pcm);
+                    }
+                    // Drain any additional audio chunks already buffered on the socket.
+                    wait = Duration::from_millis(1);
+                    continue;
                 }
-                return Ok(None);
-            }
-            Some(Incoming::Closed) => return Err("brain closed the session".into()),
-            Some(Incoming::Text(t)) => t,
-        };
-        let event = BrainEvent::parse(&text)?;
-        self.handle(&event)?;
-        Ok(Some(event))
+                Some(Incoming::Closed) => return Err("brain closed the session".into()),
+                Some(Incoming::Text(t)) => t,
+            };
+            let event = BrainEvent::parse(&text)?;
+            self.handle(&event)?;
+            return Ok(Some(event));
+        }
+        Ok(None)
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -381,23 +389,26 @@ impl<T: Transport> Client<T> {
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 let mut results: Vec<CommandResult> = Vec::new();
+                let mut interrupted = false;
                 for (i, cmd) in c.cmds.iter().enumerate() {
                     // In flight: this command and the ones after it.
                     self.in_flight = c.cmds[i..].iter().map(|c| c.cmd_id.clone()).collect();
                     // The user moves first: a takeover or Esc twice since the
                     // last command NACKs the rest, which then never run.
-                    if self.poll_user()? != Decision::Ignore {
+                    if interrupted || self.poll_user()? != Decision::Ignore {
                         let at = self.now();
                         results.extend(c.cmds[i..].iter().map(|c| CommandResult {
                             cmd_id: c.cmd_id.clone(),
                             ok: false,
                             at,
-                            error: Some("bad_command: interrupted by the user".into()),
+                            error: Some(INTERRUPTED.into()),
                             observed: None,
                         }));
                         break;
                     }
-                    results.push(self.execute(cmd));
+                    let result = self.execute(cmd);
+                    interrupted = result.error.as_deref() == Some(INTERRUPTED);
+                    results.push(result);
                 }
                 self.in_flight.clear();
                 self.results.extend(results.iter().cloned());
@@ -447,6 +458,11 @@ impl<T: Transport> Client<T> {
                         frame,
                     },
                 )?;
+            }
+            BrainEvent::LiveActivity(a) => {
+                if a.interrupted {
+                    self.stop_speaking();
+                }
             }
             BrainEvent::TaskUpdated(_)
             | BrainEvent::LiveState(_)
@@ -502,6 +518,17 @@ impl<T: Transport> Client<T> {
                 }
             }
             return Ok(json!({ "via": "noop" }));
+        }
+        if let Line::Wait { ms } = line {
+            // A wait posts no input but still has to elapse before the ACK.
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                std::thread::sleep(left.min(Duration::from_millis(10)));
+                if self.poll_user()? != Decision::Ignore {
+                    return Err(INTERRUPTED.into());
+                }
+            }
+            return Ok(json!({ "via": "wait", "ms": ms }));
         }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
